@@ -46,8 +46,14 @@ type CPUClass struct {
 }
 
 type StorageClass struct {
-	Name  string `yaml:"name"`
-	Limit int    `yaml:"limit"`
+	Name         string   `yaml:"name"`
+	Limit        int      `yaml:"limit"`
+	Node         []string `yaml:"node"`
+	CloneStorage string   `yaml:"clone_storage"`
+}
+
+func (s StorageClass) AvailableOn(node string) bool {
+	return len(s.Node) == 0 || slices.Contains(s.Node, node)
 }
 
 type NetworkConfig struct {
@@ -179,6 +185,13 @@ func (a *App) Validate() error {
 		}
 		if len(cluster.Storage) == 0 {
 			return fmt.Errorf("cluster %s storage must not be empty", clusterKey)
+		}
+		for storageKey, storage := range cluster.Storage {
+			if storage.CloneStorage != "" {
+				if staging, ok := cluster.StorageByKey(storage.CloneStorage); !ok || len(staging.Node) != 0 {
+					return fmt.Errorf("cluster %s storage %s clone_storage must name a cluster-wide storage", clusterKey, storageKey)
+				}
+			}
 		}
 		if len(cluster.Network.Bridge) == 0 {
 			return fmt.Errorf("cluster %s network.bridge must not be empty", clusterKey)

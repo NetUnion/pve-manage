@@ -442,7 +442,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	targetNode, err := s.choosePlacementNode(r.Context(), conn, req.ClusterKey, cluster, req.CPUKey, req.CPUCores, req.MemoryGB, template.RealStatus)
+	targetNode, err := s.choosePlacementNode(r.Context(), conn, req.ClusterKey, cpuOpt, storageOpt, req.CPUCores, req.MemoryGB, template.RealStatus)
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -826,8 +826,17 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			rebootNeeded = true
 		}
 		if req.StorageKey != nil {
-			if _, ok := cluster.StorageByKey(*req.StorageKey); !ok {
+			storage, ok := cluster.StorageByKey(*req.StorageKey)
+			if !ok {
 				s.jsonError(w, http.StatusBadRequest, "unknown storage_key")
+				return
+			}
+			node := vm.Node
+			if node == "" {
+				node = vm.TargetNode
+			}
+			if !storage.AvailableOn(node) {
+				s.jsonError(w, http.StatusBadRequest, "the selected storage is unavailable on this VM's node")
 				return
 			}
 			cfg["storage_key"] = *req.StorageKey
@@ -1553,6 +1562,10 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 	storageOpt, ok := cluster.StorageByKey(req.StorageKey)
 	if !ok {
 		s.jsonError(w, http.StatusBadRequest, "unknown storage_key")
+		return
+	}
+	if !storageOpt.AvailableOn(vm.Node) {
+		s.jsonError(w, http.StatusBadRequest, "the selected storage is unavailable on this VM's node")
 		return
 	}
 	bridgeOpt, ok := cluster.BridgeByKey(req.BridgeKey)

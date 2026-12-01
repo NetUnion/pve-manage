@@ -69,6 +69,7 @@ type VM = {
   vmname: string
   ip: string
   node?: string
+  target_node?: string
   sshkeys: string[]
   shared_usernames: string[]
   security_group_name: string
@@ -967,11 +968,11 @@ function chooseCpuKeyForNode(cluster: ClusterOption, node?: string): string {
   const targetNode = node?.trim()
   const candidates = cluster.cpu.filter((cpu) => {
     if (!targetNode) return true
-    return cpu.node.length === 0 || cpu.node.includes(targetNode)
+    return !cpu.node?.length || cpu.node.includes(targetNode)
   })
   const ranked = candidates.slice().sort((a, b) => {
-    const aSpecific = a.node.length > 0 && targetNode ? a.node.includes(targetNode) : false
-    const bSpecific = b.node.length > 0 && targetNode ? b.node.includes(targetNode) : false
+    const aSpecific = targetNode ? a.node?.includes(targetNode) : false
+    const bSpecific = targetNode ? b.node?.includes(targetNode) : false
     if (aSpecific !== bSpecific) return aSpecific ? -1 : 1
     if (b.limit !== a.limit) return b.limit - a.limit
     const aMemory = a.memory_limit ?? 0
@@ -1055,8 +1056,9 @@ function quotaContextUser(): { quota?: Me['quota']; usage?: Me['usage'] } | null
   if (owner) {
     return state.users.find((user) => user.username === owner) ?? state.me
   }
-  if (state.vmDialogMode === 'edit' && state.vmDialogVm) {
-    return state.users.find((user) => user.username === state.vmDialogVm.owner_username) ?? state.me
+  const vm = state.vmDialogVm
+  if (state.vmDialogMode === 'edit' && vm) {
+    return state.users.find((user) => user.username === vm.owner_username) ?? state.me
   }
   return state.me
 }
@@ -2122,18 +2124,30 @@ function renderVmFormOptions() {
   }
 
   const cpuOptions = cluster.cpu
-  const storageOptions = cluster.storage
   const bridgeOptions = cluster.network
   const cpuKeys = new Set(cpuOptions.map((cpu) => cpu.key))
-  const storageKeys = new Set(storageOptions.map((storage) => storage.key))
   const bridgeKeys = new Set(bridgeOptions.map((network) => network.key))
   const adoptNode = isAdopt ? state.vmDialogVm?.node : undefined
 
   els.vmCpuKey.innerHTML = cpuOptions.map((cpu) => {
-    const nodes = cpu.node.length ? cpu.node.join(', ') : '全部节点'
+    const nodes = cpu.node?.length ? cpu.node.join(', ') : '全部节点'
     return `<option value="${escapeHtml(cpu.key)}">${escapeHtml(cpu.name)} · ${cpu.limit} 核 / ${cpu.memory_limit} GB · ${escapeHtml(shortKey(nodes))}</option>`
   }).join('')
-  els.vmStorageKey.innerHTML = storageOptions.map((s) => `<option value="${escapeHtml(s.key)}">${escapeHtml(s.name)} · ${s.limit} GB</option>`).join('')
+  if (previousCpu && cpuKeys.has(previousCpu)) els.vmCpuKey.value = previousCpu
+  if (!els.vmCpuKey.value && adoptNode) els.vmCpuKey.value = chooseCpuKeyForNode(cluster, adoptNode)
+  if (!els.vmCpuKey.value && cpuOptions[0]) els.vmCpuKey.value = cpuOptions[0].key
+
+  const selectedCpu = cpuOptions.find((cpu) => cpu.key === els.vmCpuKey.value)
+  const currentNode = state.vmDialogMode === 'create' ? undefined : (state.vmDialogVm?.node || state.vmDialogVm?.target_node)
+  const eligibleNodes = currentNode ? [currentNode] : selectedCpu?.node ?? []
+  const storageOptions = cluster.storage.filter((storage) =>
+    !storage.node?.length || !eligibleNodes.length || eligibleNodes.some((node) => storage.node?.includes(node)),
+  )
+  els.vmStorageKey.innerHTML = storageOptions.length
+    ? storageOptions.map((s) => `<option value="${escapeHtml(s.key)}">${escapeHtml(s.name)} · ${s.limit} GB</option>`).join('')
+    : '<option value="">当前节点无可用存储</option>'
+  if (storageOptions.some((storage) => storage.key === previousStorage)) els.vmStorageKey.value = previousStorage
+
   els.vmBridgeKey.innerHTML = bridgeOptions.map((n) => `<option value="${escapeHtml(n.key)}">${escapeHtml(n.key)} · ${escapeHtml(n.uestc)}</option>`).join('')
   const templates = isAdopt ? [] : state.templates.filter((tpl) => tpl.cluster_key === cluster.key)
   const currentTemplateId = state.vmDialogVm ? configNumber(state.vmDialogVm.config, 'template_vmid', 0) : 0
@@ -2165,11 +2179,6 @@ function renderVmFormOptions() {
         .join('')
     : `<option value="">${securityGroupOwnerFilter ? `${escapeHtml(securityGroupOwnerFilter)} 没有安全组` : '请先创建安全组'}</option>`
 
-  if (previousCpu && cpuKeys.has(previousCpu)) els.vmCpuKey.value = previousCpu
-  if (!els.vmCpuKey.value && adoptNode) els.vmCpuKey.value = chooseCpuKeyForNode(cluster, adoptNode)
-  if (!els.vmCpuKey.value && cpuOptions[0]) els.vmCpuKey.value = cpuOptions[0].key
-  if (previousStorage && storageKeys.has(previousStorage)) els.vmStorageKey.value = previousStorage
-  if (!els.vmStorageKey.value && storageOptions[0]) els.vmStorageKey.value = storageOptions[0].key
   if (previousBridge && bridgeKeys.has(previousBridge)) els.vmBridgeKey.value = previousBridge
   if (!els.vmBridgeKey.value && bridgeOptions[0]) els.vmBridgeKey.value = bridgeOptions[0].key
   if (previousSg) els.vmSg.value = previousSg

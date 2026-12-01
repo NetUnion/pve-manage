@@ -27,9 +27,10 @@ type CPUOption struct {
 }
 
 type StorageOption struct {
-	Key   string `json:"key"`
-	Name  string `json:"name"`
-	Limit int    `json:"limit"`
+	Key   string   `json:"key"`
+	Name  string   `json:"name"`
+	Limit int      `json:"limit"`
+	Node  []string `json:"node,omitempty"`
 }
 
 type NetworkOption struct {
@@ -67,6 +68,7 @@ func BuildOptions(cfg *config.App) OptionsResponse {
 				Key:   storageKey,
 				Name:  storage.Name,
 				Limit: storage.Limit,
+				Node:  append([]string(nil), storage.Node...),
 			})
 		}
 

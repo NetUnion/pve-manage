@@ -814,28 +814,39 @@ type vmAllocationQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func (s *Server) choosePlacementNode(ctx context.Context, q vmAllocationQuerier, clusterKey string, cluster config.Cluster, cpuKey string, requestedCores int, requestedMemoryGB int, templateReal json.RawMessage) (string, error) {
-	cpu, ok := cluster.CPUByKey(cpuKey)
-	if !ok {
-		return "", fmt.Errorf("unknown cpu_key")
-	}
+func (s *Server) choosePlacementNode(ctx context.Context, q vmAllocationQuerier, clusterKey string, cpu config.CPUClass, storage config.StorageClass, requestedCores int, requestedMemoryGB int, templateReal json.RawMessage) (string, error) {
 	candidates := normalizeStringList(cpu.Node)
+	templateNode := templateNodeFromRealStatus(templateReal)
 	if len(candidates) == 0 {
-		return templateNodeFromRealStatus(templateReal), nil
+		candidates = normalizeStringList(storage.Node)
+		if len(candidates) == 0 {
+			return templateNode, nil
+		}
+	}
+	eligible := candidates[:0]
+	for _, node := range candidates {
+		if storage.AvailableOn(node) {
+			eligible = append(eligible, node)
+		}
+	}
+	if len(eligible) == 0 {
+		return "", fmt.Errorf("the selected CPU and storage have no common node")
+	}
+	if len(eligible) == 1 {
+		return eligible[0], nil
 	}
 
-	templateNode := templateNodeFromRealStatus(templateReal)
-	best, found, err := s.lowestStaticAllocationNode(ctx, q, clusterKey, candidates, cpu, requestedCores, requestedMemoryGB, templateNode)
+	best, found, err := s.lowestStaticAllocationNode(ctx, q, clusterKey, eligible, cpu, requestedCores, requestedMemoryGB, templateNode)
 	if err != nil {
 		return "", err
 	}
 	if found {
 		return best, nil
 	}
-	if containsString(candidates, templateNode) {
+	if containsString(eligible, templateNode) {
 		return templateNode, nil
 	}
-	return candidates[0], nil
+	return eligible[0], nil
 }
 
 func (s *Server) lowestStaticAllocationNode(ctx context.Context, q vmAllocationQuerier, clusterKey string, nodes []string, cpu config.CPUClass, requestedCores int, requestedMemoryGB int, preferredTie string) (string, bool, error) {

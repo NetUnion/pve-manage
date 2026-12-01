@@ -952,6 +952,13 @@ func (w *Worker) createVM(ctx context.Context, vm vmRow, prefer map[string]any, 
 	if storage == "" {
 		return "", fmt.Errorf("storage_key is required")
 	}
+	cloneStorage := storage
+	if option, ok := cluster.StorageByKey(storage); ok && !option.AvailableOn(template.Node) {
+		cloneStorage = option.CloneStorage
+		if cloneStorage == "" {
+			return "", fmt.Errorf("storage %s is unavailable on template node %s and has no clone_storage", storage, template.Node)
+		}
+	}
 	desiredName := vmname.Prefixed(vm.OwnerUsername, vm.VMName)
 	if err := vmname.ValidatePVE(desiredName); err != nil {
 		return "", err
@@ -960,12 +967,12 @@ func (w *Worker) createVM(ctx context.Context, vm vmRow, prefer map[string]any, 
 	if err := w.pve.EnsurePool(ctx, vm.ClusterKey, poolID); err != nil {
 		return "", err
 	}
-	if err := w.pve.CloneFull(ctx, vm.ClusterKey, template.Node, template.VMID, vm.VMID, desiredName, storage, poolID); err != nil {
+	if err := w.pve.CloneFull(ctx, vm.ClusterKey, template.Node, template.VMID, vm.VMID, desiredName, cloneStorage, poolID); err != nil {
 		return "", err
 	}
 	currentNode := template.Node
 	if targetNode != "" && targetNode != template.Node {
-		if err := w.pve.MigrateVM(ctx, vm.ClusterKey, template.Node, vm.VMID, targetNode, storage); err != nil {
+		if err := w.pve.MigrateVM(ctx, vm.ClusterKey, template.Node, vm.VMID, targetNode, cloneStorage); err != nil {
 			if cleanupErr := w.pve.DeleteVM(ctx, vm.ClusterKey, currentNode, vm.VMID); cleanupErr != nil {
 				w.logger.WarnContext(ctx, "cleanup failed vm after migration error", "cluster", vm.ClusterKey, "vmid", vm.VMID, "node", currentNode, "error", cleanupErr)
 			}
