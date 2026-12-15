@@ -158,6 +158,7 @@ type VM struct {
 	UpdatedAt          string          `json:"updated_at"`
 	DeletedAt          *string         `json:"deleted_at,omitempty"`
 	DeleteRequestedAt  *string         `json:"delete_requested_at,omitempty"`
+	DeleteStartedAt    *string         `json:"delete_started_at,omitempty"`
 	DeleteExecuteAfter *string         `json:"delete_execute_after,omitempty"`
 	Metrics            *vmMetrics      `json:"metrics,omitempty"`
 	MetricsHistory     []vmMetricPoint `json:"metrics_history,omitempty"`
@@ -246,6 +247,7 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 			DeletedAt:          vm.DeletedAt,
 			DeleteRequestedAt:  vm.DeleteRequestedAt,
 			DeleteExecuteAfter: vm.DeleteExecuteAfter,
+			DeleteStartedAt:    vm.DeleteStartedAt,
 			Metrics:            vm.Metrics,
 			MetricsHistory:     vm.MetricsHistory,
 		},
@@ -584,6 +586,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 			DeletedAt:          vm.DeletedAt,
 			DeleteRequestedAt:  vm.DeleteRequestedAt,
 			DeleteExecuteAfter: vm.DeleteExecuteAfter,
+			DeleteStartedAt:    vm.DeleteStartedAt,
 		},
 		Password: password,
 	})
@@ -1162,15 +1165,21 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(r.Context(), `
+	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'deleting', sync_error = NULL,
 		    delete_requested_at = $2, delete_execute_after = $3, updated_at = $4, version = version + 1
-		WHERE id = $5
-	`, string(preferBytes), nowStr, execStr, nowStr, vm.ID); err != nil {
+		WHERE id = $5 AND version = $6 AND deleted_at IS NULL AND delete_started_at IS NULL AND delete_requested_at IS NULL
+	`, string(preferBytes), nowStr, execStr, nowStr, vm.ID, vm.Version)
+	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		s.jsonError(w, http.StatusConflict, "虚拟机状态已变化或已进入不可撤销的删除阶段，请刷新后查看")
+		return
+	}
+
 	if err := cancelVMTasksTx(r.Context(), tx, vm.ID); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1239,19 +1248,25 @@ func (s *Server) handleRestoreVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(r.Context(), `
+	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'pending', sync_error = NULL,
 		    delete_requested_at = NULL, delete_execute_after = NULL, updated_at = $2, version = version + 1
-		WHERE id = $3
-	`, string(preferBytes), nowStr, vm.ID); err != nil {
+		WHERE id = $3 AND version = $4 AND deleted_at IS NULL AND delete_started_at IS NULL AND delete_requested_at IS NOT NULL
+	`, string(preferBytes), nowStr, vm.ID, vm.Version)
+	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		s.jsonError(w, http.StatusConflict, "虚拟机状态已变化或已进入不可撤销的删除阶段，请刷新后查看")
+		return
+	}
+
 	if _, err := tx.ExecContext(r.Context(), `
 		UPDATE vm_tasks
 		SET status = 'canceled', updated_at = $1
-		WHERE vm_id = $2 AND kind = 'delete' AND status IN ('pending', 'running')
+		WHERE vm_id = $2 AND kind = 'delete' AND status IN ('pending', 'running', 'failed')
 	`, nowStr, vm.ID); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1321,16 +1336,22 @@ func (s *Server) handleDeleteNowVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(r.Context(), `
+	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'deleting', sync_error = NULL,
 		    delete_requested_at = COALESCE(delete_requested_at, $2),
 		    delete_execute_after = $3, updated_at = $4, version = version + 1
-		WHERE id = $5
-	`, string(preferBytes), nowStr, nowStr, nowStr, vm.ID); err != nil {
+		WHERE id = $5 AND version = $6 AND deleted_at IS NULL AND delete_started_at IS NULL AND delete_requested_at IS NOT NULL
+	`, string(preferBytes), nowStr, nowStr, nowStr, vm.ID, vm.Version)
+	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		s.jsonError(w, http.StatusConflict, "虚拟机状态已变化或已进入不可撤销的删除阶段，请刷新后查看")
+		return
+	}
+
 	if err := cancelVMTasksTx(r.Context(), tx, vm.ID); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1375,14 +1396,19 @@ func (s *Server) handlePauseVMTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := timestamp()
-	if _, err := s.db.ExecContext(r.Context(), `
+	result, err := s.db.ExecContext(r.Context(), `
 		UPDATE vms
 		SET task_queue_paused = 1,
 		    updated_at = $1,
 		    version = version + 1
-		WHERE id = $2
-	`, now, id); err != nil {
+		WHERE id = $2 AND version = $3 AND deleted_at IS NULL AND delete_started_at IS NULL
+	`, now, id, vm.Version)
+	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		s.jsonError(w, http.StatusConflict, "虚拟机状态已变化或已进入永久删除阶段")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paused": true})
@@ -1417,14 +1443,19 @@ func (s *Server) handleResumeVMTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := timestamp()
-	if _, err := s.db.ExecContext(r.Context(), `
+	result, err := s.db.ExecContext(r.Context(), `
 		UPDATE vms
 		SET task_queue_paused = 0,
 		    updated_at = $1,
 		    version = version + 1
-		WHERE id = $2
-	`, now, id); err != nil {
+		WHERE id = $2 AND version = $3 AND deleted_at IS NULL AND delete_started_at IS NULL
+	`, now, id, vm.Version)
+	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		s.jsonError(w, http.StatusConflict, "虚拟机状态已变化或已进入永久删除阶段")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paused": false})

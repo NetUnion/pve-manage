@@ -93,6 +93,7 @@ type vmSummary struct {
 	UpdatedAt          string          `json:"updated_at"`
 	DeletedAt          *string         `json:"deleted_at,omitempty"`
 	DeleteRequestedAt  *string         `json:"delete_requested_at,omitempty"`
+	DeleteStartedAt    *string         `json:"delete_started_at,omitempty"`
 	DeleteExecuteAfter *string         `json:"delete_execute_after,omitempty"`
 	Metrics            *vmMetrics      `json:"metrics,omitempty"`
 	MetricsHistory     []vmMetricPoint `json:"metrics_history,omitempty"`
@@ -968,13 +969,13 @@ func templateNodeFromRealStatus(raw json.RawMessage) string {
 const vmBaseSelectColumns = `v.id, v.owner_username, v.cluster_key, v.vmid, v.vmname, v.ip, v.node, v.target_node,
 	v.sshkeys_json, v.shared_usernames_json, v.security_group_name, v.uestc_restricted, v.quota_exempt, v.managed,
 	v.task_queue_paused, v.config_json, v.prefer_status_json, v.real_status_json, v.sync_state, v.sync_error, v.version,
-	v.created_at, v.updated_at, v.deleted_at, v.delete_requested_at, v.delete_execute_after`
+	v.created_at, v.updated_at, v.deleted_at, v.delete_requested_at, v.delete_execute_after, v.delete_started_at`
 
 type vmScanBuffers struct {
-	sshkeys, shared                                  string
-	configRaw, preferRaw, realRaw                    string
-	node, targetNode                                 sql.NullString
-	deletedAt, deleteRequestedAt, deleteExecuteAfter sql.NullString
+	sshkeys, shared                                                   string
+	configRaw, preferRaw, realRaw                                     string
+	node, targetNode                                                  sql.NullString
+	deletedAt, deleteRequestedAt, deleteExecuteAfter, deleteStartedAt sql.NullString
 }
 
 func (item *vmSummary) baseScanDest(buf *vmScanBuffers) []any {
@@ -1005,6 +1006,7 @@ func (item *vmSummary) baseScanDest(buf *vmScanBuffers) []any {
 		&buf.deletedAt,
 		&buf.deleteRequestedAt,
 		&buf.deleteExecuteAfter,
+		&buf.deleteStartedAt,
 	}
 }
 
@@ -1022,6 +1024,7 @@ func (buf *vmScanBuffers) apply(item *vmSummary) {
 	item.SharedUsernames = parseJSONStrings(buf.shared)
 	item.DeletedAt = parseNullableTime(buf.deletedAt)
 	item.DeleteRequestedAt = parseNullableTime(buf.deleteRequestedAt)
+	item.DeleteStartedAt = parseNullableTime(buf.deleteStartedAt)
 	item.DeleteExecuteAfter = parseNullableTime(buf.deleteExecuteAfter)
 }
 

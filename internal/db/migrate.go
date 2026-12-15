@@ -302,6 +302,11 @@ ALTER TABLE vms
     ADD COLUMN metrics_network DOUBLE PRECISION;
 `,
 	},
+	{
+		Version: 17,
+		Name:    "irreversible_vm_deletion",
+		SQL:     "ALTER TABLE vms ADD COLUMN delete_started_at TEXT;",
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

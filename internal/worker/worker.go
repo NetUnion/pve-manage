@@ -22,11 +22,25 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+type deletionClient interface {
+	FindVMNode(context.Context, string, int) (string, bool, error)
+	ShutdownVM(context.Context, string, string, int) error
+	StopVM(context.Context, string, string, int) error
+	DeleteVM(context.Context, string, string, int) error
+	ListVMSnapshots(context.Context, string, string, int) ([]pve.Snapshot, error)
+	DeleteVMSnapshot(context.Context, string, string, int, string) error
+	ListBackupStorages(context.Context, string, string) ([]pve.Storage, error)
+	ListStorageContent(context.Context, string, string, string, int, string) ([]pve.StorageContent, error)
+	DeleteStorageContent(context.Context, string, string, string, string) error
+}
+
 type Worker struct {
-	logger *slog.Logger
-	db     *sql.DB
-	config *config.App
-	pve    *pve.Client
+	leader   *sql.Conn
+	logger   *slog.Logger
+	db       *sql.DB
+	config   *config.App
+	pve      *pve.Client
+	deletion deletionClient
 }
 
 const (
@@ -121,14 +135,29 @@ type templateRecord struct {
 
 func New(logger *slog.Logger, db *sql.DB, cfg *config.App, pveClient *pve.Client) *Worker {
 	return &Worker{
-		logger: logger,
-		db:     db,
-		config: cfg,
-		pve:    pveClient,
+		logger:   logger,
+		db:       db,
+		config:   cfg,
+		pve:      pveClient,
+		deletion: pveClient,
 	}
 }
 
 func (w *Worker) Run(ctx context.Context) error {
+	conn, err := w.acquireLeadership(ctx)
+	if err != nil {
+		return err
+	}
+	defer discardLeader(conn)
+	// Keep all queue ownership transitions on the session holding the lock.
+	// A disconnected worker cannot finalize a task claimed by its replacement.
+	active := *w
+	active.leader = conn
+	w = &active
+	ctx, stopLeader := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go monitorLeader(ctx, conn, stopLeader, done)
+	defer func() { stopLeader(); <-done }()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 
@@ -137,7 +166,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	recoveredMaintenance, recoveredVM, err := w.recoverAbandonedRunningTasks(recoverCtx)
 	cancel()
 	if err != nil {
-		w.logger.WarnContext(ctx, "recover abandoned running tasks failed", "error", err)
+		return fmt.Errorf("recover abandoned running tasks: %w", err)
 	} else {
 		w.logger.InfoContext(ctx, "abandoned running tasks recovered", "maintenance_tasks", recoveredMaintenance, "vm_tasks", recoveredVM)
 	}
@@ -156,9 +185,18 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
+// An interrupted reboot may already have reached PVE. Leave it for manual
+// verification rather than issuing an automatic second reboot.
+const recoverVMTasksSQL = `
+ UPDATE vm_tasks
+ SET status=CASE WHEN kind='reboot' OR (kind='power' AND payload_json::jsonb->>'power'='reboot') THEN 'failed' ELSE 'pending' END,
+     error=CASE WHEN kind='reboot' OR (kind='power' AND payload_json::jsonb->>'power'='reboot') THEN 'Worker interrupted; verify reboot outcome before manual retry' END,
+     started_at=NULL,finished_at=NULL,updated_at=$1
+ WHERE status='running'`
+
 func (w *Worker) recoverAbandonedRunningTasks(ctx context.Context) (int64, int64, error) {
 	now := timestamp()
-	res, err := w.db.ExecContext(ctx, `
+	res, err := w.control().ExecContext(ctx, `
 		UPDATE maintenance_tasks
 		SET status = 'pending',
 		    error = NULL,
@@ -171,15 +209,7 @@ func (w *Worker) recoverAbandonedRunningTasks(ctx context.Context) (int64, int64
 		return 0, 0, err
 	}
 	maintenanceCount, _ := res.RowsAffected()
-	res, err = w.db.ExecContext(ctx, `
-		UPDATE vm_tasks
-		SET status = 'pending',
-		    error = NULL,
-		    started_at = NULL,
-		    finished_at = NULL,
-		    updated_at = $1
-		WHERE status = 'running'
-	`, now)
+	res, err = w.control().ExecContext(ctx, recoverVMTasksSQL, now)
 	if err != nil {
 		return maintenanceCount, 0, err
 	}
@@ -190,7 +220,7 @@ func (w *Worker) recoverAbandonedRunningTasks(ctx context.Context) (int64, int64
 func (w *Worker) recoverStaleRunningTasks(ctx context.Context) (int64, int64, error) {
 	now := timestamp()
 	cutoff := time.Now().UTC().Add(-abandonedRunningTaskAfter).Format(time.RFC3339Nano)
-	res, err := w.db.ExecContext(ctx, `
+	res, err := w.control().ExecContext(ctx, `
 		UPDATE maintenance_tasks
 		SET status = 'pending',
 		    error = NULL,
@@ -204,16 +234,7 @@ func (w *Worker) recoverStaleRunningTasks(ctx context.Context) (int64, int64, er
 		return 0, 0, err
 	}
 	maintenanceCount, _ := res.RowsAffected()
-	res, err = w.db.ExecContext(ctx, `
-		UPDATE vm_tasks
-		SET status = 'pending',
-		    error = NULL,
-		    started_at = NULL,
-		    finished_at = NULL,
-		    updated_at = $1
-		WHERE status = 'running'
-		  AND updated_at <= $2
-	`, now, cutoff)
+	res, err = w.control().ExecContext(ctx, recoverVMTasksSQL+` AND updated_at <= $2`, now, cutoff)
 	if err != nil {
 		return maintenanceCount, 0, err
 	}
@@ -265,18 +286,25 @@ func (w *Worker) syncOnce(ctx context.Context) error {
 		return err
 	}
 	for _, task := range tasks {
-		if err := w.markTaskRunning(ctx, task.TaskID); err != nil {
+		if err := w.markTaskRunning(ctx, task); err != nil {
 			w.logger.ErrorContext(ctx, "update running task state", "task_id", task.TaskID, "error", err)
 			continue
 		}
 		task.AttemptCount++
 		if err := w.runTask(ctx, task); err != nil {
+			if errors.Is(err, errTaskChanged) {
+				// A restore or newer revision has superseded this execution.
+				if _, cancelErr := w.control().ExecContext(ctx, `UPDATE vm_tasks SET status='canceled',finished_at=$1,updated_at=$1 WHERE id=$2 AND status='running' AND attempt_count=$3`, timestamp(), task.TaskID, task.AttemptCount); cancelErr != nil {
+					return cancelErr
+				}
+				continue
+			}
 			w.logger.ErrorContext(ctx, "run vm task failed", "task_id", task.TaskID, "vm_id", task.VM.ID, "kind", task.Kind, "error", err)
 			if updateErr := w.markTaskFailed(ctx, task.TaskID, err.Error()); updateErr != nil {
 				w.logger.ErrorContext(ctx, "update failed task state", "task_id", task.TaskID, "error", updateErr)
 			}
-			if task.AttemptCount > maxVMTaskAutoRetries {
-				if updateErr := w.markFailed(ctx, task.VM.ID, err.Error()); updateErr != nil {
+			if task.AttemptCount > maxVMTaskAutoRetries || isReboot(task) {
+				if updateErr := w.markFailed(ctx, task.VM, err.Error()); updateErr != nil {
 					w.logger.ErrorContext(ctx, "update failed vm state", "vm_id", task.VM.ID, "error", updateErr)
 				}
 			}
@@ -362,34 +390,33 @@ func (w *Worker) runMaintenanceTask(ctx context.Context, task maintenanceTaskRow
 
 func (w *Worker) markMaintenanceTaskRunning(ctx context.Context, taskID int64) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	return requireUpdate(w.control().ExecContext(ctx, `
 		UPDATE maintenance_tasks
 		SET status = 'running',
 		    error = NULL,
 		    started_at = COALESCE(started_at, $1),
 		    finished_at = NULL,
 		    updated_at = $2
-		WHERE id = $3
-	`, now, now, taskID)
-	return err
+		WHERE id = $3 AND status IN ('pending','failed')
+	`, now, now, taskID))
 }
 
 func (w *Worker) markMaintenanceTaskDone(ctx context.Context, taskID int64) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE maintenance_tasks
 		SET status = 'done', error = NULL, finished_at = COALESCE(finished_at, $1), updated_at = $2
-		WHERE id = $3
+		WHERE id = $3 AND status='running'
 	`, now, now, taskID)
 	return err
 }
 
 func (w *Worker) markMaintenanceTaskFailed(ctx context.Context, taskID int64, message string) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE maintenance_tasks
 		SET status = 'failed', error = $1, updated_at = $2, finished_at = COALESCE(finished_at, $3)
-		WHERE id = $4
+		WHERE id = $4 AND status='running'
 	`, message, now, now, taskID)
 	return err
 }
@@ -431,7 +458,7 @@ func (w *Worker) pendingTasks(ctx context.Context) ([]vmTaskRow, error) {
 	rows, err := w.db.QueryContext(ctx, `
 		SELECT
 			vt.id, vt.kind, vt.payload_json, vt.status, vt.seq, vt.attempt_count, vt.updated_at, vt.started_at, vt.finished_at,
-			v.id, v.owner_username, v.cluster_key, v.vmid, v.vmname, v.ip, v.node, v.target_node, v.password, v.sshkeys_json, v.shared_usernames_json,
+			v.id, v.owner_username, v.cluster_key, v.vmid, v.vmname, v.ip, COALESCE(v.node, ''), v.target_node, v.password, v.sshkeys_json, v.shared_usernames_json,
 			v.security_group_name, v.uestc_restricted, v.config_json, v.prefer_status_json, v.real_status_json,
 			v.sync_state, v.managed, v.task_queue_paused, v.version, v.delete_requested_at, v.delete_execute_after
 		FROM vm_tasks vt
@@ -510,9 +537,16 @@ func (w *Worker) pendingTasks(ctx context.Context) ([]vmTaskRow, error) {
 	return items, rows.Err()
 }
 
+func isReboot(task vmTaskRow) bool {
+	return task.Kind == "reboot" || (task.Kind == "power" && stringFromMap(parseJSONMap(task.PayloadJSON), "power", "") == "reboot")
+}
+
 func vmTaskReady(task vmTaskRow, now time.Time) bool {
 	if task.Status == "pending" {
 		return true
+	}
+	if isReboot(task) {
+		return false
 	}
 	delay, ok := vmTaskRetryDelay(task.AttemptCount)
 	if !ok {
@@ -578,7 +612,7 @@ func (w *Worker) ensureExpiredDeleteTasks(ctx context.Context) error {
 
 func (w *Worker) cancelSupersededTasksForDeletingVMs(ctx context.Context) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vm_tasks
 		SET status = 'canceled', updated_at = $1, finished_at = COALESCE(finished_at, $2)
 		WHERE kind <> 'delete'
@@ -599,6 +633,21 @@ func (w *Worker) queueVMTask(ctx context.Context, vmID int64, kind string, paylo
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// An expiration scan may race a restore or a new deletion.
+	var due bool
+	err = tx.QueryRowContext(ctx, `SELECT delete_requested_at IS NOT NULL AND delete_execute_after IS NOT NULL AND delete_execute_after <= $2
+ FROM vms WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, vmID, timestamp()).Scan(&due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || !due {
+		return err
+	}
+	var queued bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM vm_tasks WHERE vm_id=$1 AND kind='delete' AND status IN ('pending','running','failed'))`, vmID).Scan(&queued); err != nil || queued {
+		return err
+	}
 
 	var nextSeq int
 	if err := tx.QueryRowContext(ctx, `
@@ -626,7 +675,7 @@ func (w *Worker) runTask(ctx context.Context, task vmTaskRow) error {
 	var err error
 	switch task.Kind {
 	case "provision", "apply":
-		err = w.syncVM(ctx, task.VM)
+		err = w.syncVM(ctx, task.VM, task.TaskID)
 	case "power":
 		var payload map[string]any
 		if e := json.Unmarshal([]byte(task.PayloadJSON), &payload); e != nil {
@@ -644,7 +693,7 @@ func (w *Worker) runTask(ctx context.Context, task vmTaskRow) error {
 		if e := json.Unmarshal([]byte(task.VM.PreferStatusJSON), &prefer); e != nil {
 			return fmt.Errorf("invalid prefer_status_json: %w", e)
 		}
-		err = w.syncDelete(ctx, task.VM, prefer, payload)
+		err = w.syncDelete(ctx, task.VM, task.TaskID, prefer, payload)
 	default:
 		return fmt.Errorf("unknown task kind %q", task.Kind)
 	}
@@ -673,7 +722,7 @@ func (w *Worker) runPowerTask(ctx context.Context, vm vmRow, power string) error
 	if err != nil {
 		return err
 	}
-	return w.markSynced(ctx, vm.ID, map[string]any{
+	return w.markSynced(ctx, vm, map[string]any{
 		"intent":         "present",
 		"power":          stringFromMap(status, "status", power),
 		"vmid":           vm.VMID,
@@ -697,9 +746,9 @@ func (w *Worker) runRebootTask(ctx context.Context, vm vmRow) error {
 	return w.applyPower(ctx, vm, node, "reboot")
 }
 
-func (w *Worker) markTaskRunning(ctx context.Context, taskID int64) error {
+func (w *Worker) markTaskRunning(ctx context.Context, task vmTaskRow) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	return requireUpdate(w.control().ExecContext(ctx, `
 		UPDATE vm_tasks
 		SET status = 'running',
 		    error = NULL,
@@ -707,27 +756,27 @@ func (w *Worker) markTaskRunning(ctx context.Context, taskID int64) error {
 		    started_at = COALESCE(started_at, $1),
 		    finished_at = NULL,
 		    updated_at = $2
-		WHERE id = $3
-	`, now, now, taskID)
-	return err
+		WHERE id = $3 AND status = $4 AND status IN ('pending','failed') AND attempt_count = $5
+ AND EXISTS (SELECT 1 FROM vms v WHERE v.id=vm_tasks.vm_id AND v.version=$6 AND v.deleted_at IS NULL AND v.managed=1 AND v.task_queue_paused=0)
+	`, now, now, task.TaskID, task.Status, task.AttemptCount, task.VM.Version))
 }
 
 func (w *Worker) markTaskDone(ctx context.Context, taskID int64) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vm_tasks
 		SET status = 'done', error = NULL, finished_at = COALESCE(finished_at, $1), updated_at = $2
-		WHERE id = $3
+		WHERE id = $3 AND status='running'
 	`, now, now, taskID)
 	return err
 }
 
 func (w *Worker) markTaskFailed(ctx context.Context, taskID int64, message string) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vm_tasks
 		SET status = 'failed', error = $1, updated_at = $2, finished_at = COALESCE(finished_at, $3)
-		WHERE id = $4
+		WHERE id = $4 AND status='running'
 	`, message, now, now, taskID)
 	return err
 }
@@ -818,7 +867,7 @@ func (w *Worker) syncUnmanagedVMs(ctx context.Context) error {
 	return nil
 }
 
-func (w *Worker) syncVM(ctx context.Context, vm vmRow) error {
+func (w *Worker) syncVM(ctx context.Context, vm vmRow, taskID int64) error {
 	var prefer map[string]any
 	if err := json.Unmarshal([]byte(vm.PreferStatusJSON), &prefer); err != nil {
 		return fmt.Errorf("invalid prefer_status_json: %w", err)
@@ -826,7 +875,7 @@ func (w *Worker) syncVM(ctx context.Context, vm vmRow) error {
 
 	intent, _ := prefer["intent"].(string)
 	if intent == "delete_pending" || vm.SyncState == "deleting" || vm.DeleteRequestedAt.Valid {
-		return w.syncDelete(ctx, vm, prefer, nil)
+		return w.syncDelete(ctx, vm, taskID, prefer, nil)
 	}
 	return w.syncPresent(ctx, vm, prefer)
 }
@@ -859,7 +908,7 @@ func (w *Worker) syncPresent(ctx context.Context, vm vmRow, prefer map[string]an
 		}()
 	}
 	if node != "" && vm.Node != node {
-		if err := w.markNode(ctx, vm.ID, node); err != nil {
+		if err := w.markNode(ctx, vm, node); err != nil {
 			return err
 		}
 	}
@@ -885,7 +934,7 @@ func (w *Worker) syncPresent(ctx context.Context, vm vmRow, prefer map[string]an
 	if power == "" {
 		power = stringFrom(prefer, "power", "unknown")
 	}
-	err = w.markSynced(ctx, vm.ID, map[string]any{
+	err = w.markSynced(ctx, vm, map[string]any{
 		"intent":         "present",
 		"power":          power,
 		"vmid":           vm.VMID,
@@ -1085,7 +1134,7 @@ func (w *Worker) applyVMConfigIfNeeded(ctx context.Context, vm vmRow, prefer map
 		return err
 	}
 	if passwordChanged {
-		return w.markPasswordSynced(ctx, vm.ID)
+		return w.markPasswordSynced(ctx, vm)
 	}
 	return nil
 }
@@ -1421,18 +1470,30 @@ func isPowerTimeoutError(err error) bool {
 	return strings.Contains(msg, "got timeout") || strings.Contains(msg, "timed out") || strings.Contains(msg, "timeout")
 }
 
-func (w *Worker) syncDelete(ctx context.Context, vm vmRow, prefer map[string]any, payload map[string]any) error {
-	node, exists, err := w.pve.FindVMNode(ctx, vm.ClusterKey, vm.VMID)
+func (w *Worker) syncDelete(ctx context.Context, vm vmRow, taskID int64, prefer map[string]any, payload map[string]any) error {
+	if !vm.DeleteRequestedAt.Valid {
+		return errTaskChanged
+	}
+	if err := w.checkDeletion(ctx, vm, taskID, false); err != nil {
+		return err
+	}
+	node, exists, err := w.deletion.FindVMNode(ctx, vm.ClusterKey, vm.VMID)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		return w.markDeleted(ctx, vm.ID)
+		if err := w.beginCleanup(ctx, vm, taskID); err != nil {
+			return err
+		}
+		return w.markDeleted(ctx, vm)
 	}
-	if err := w.pve.ShutdownVM(ctx, vm.ClusterKey, node, vm.VMID); err != nil {
+	if err := w.checkDeletion(ctx, vm, taskID, false); err != nil {
+		return err
+	}
+	if err := w.deletion.ShutdownVM(ctx, vm.ClusterKey, node, vm.VMID); err != nil {
 		if isPowerTimeoutError(err) {
 			w.logger.WarnContext(ctx, "shutdown before delete timed out, falling back to hard stop", "id", vm.ID, "error", err)
-			if stopErr := w.pve.StopVM(ctx, vm.ClusterKey, node, vm.VMID); stopErr != nil {
+			if stopErr := w.deletion.StopVM(ctx, vm.ClusterKey, node, vm.VMID); stopErr != nil {
 				w.logger.WarnContext(ctx, "hard stop before delete failed", "id", vm.ID, "error", stopErr)
 			}
 		} else {
@@ -1445,7 +1506,7 @@ func (w *Worker) syncDelete(ctx context.Context, vm vmRow, prefer map[string]any
 		return fmt.Errorf("invalid delete_execute_after: %w", err)
 	}
 	if time.Now().Before(deleteAt) {
-		return w.markDeletePending(ctx, vm.ID, map[string]any{
+		return w.markDeletePending(ctx, vm, map[string]any{
 			"intent":               "delete_pending",
 			"power":                "stopped",
 			"node":                 node,
@@ -1454,13 +1515,20 @@ func (w *Worker) syncDelete(ctx context.Context, vm vmRow, prefer map[string]any
 			"last_synced_at":       timestamp(),
 		})
 	}
+	// A committed marker, not the task status, permanently closes the restore window.
+	if err := w.beginCleanup(ctx, vm, taskID); err != nil {
+		return err
+	}
 	if err := w.cleanupDeletionArtifacts(ctx, vm, node); err != nil {
 		return err
 	}
-	if err := w.pve.DeleteVM(ctx, vm.ClusterKey, node, vm.VMID); err != nil {
+	if err := w.checkDeletion(ctx, vm, taskID, true); err != nil {
 		return err
 	}
-	if err := w.markDeleted(ctx, vm.ID); err != nil {
+	if err := w.deletion.DeleteVM(ctx, vm.ClusterKey, node, vm.VMID); err != nil {
+		return err
+	}
+	if err := w.markDeleted(ctx, vm); err != nil {
 		return err
 	}
 	if err := w.cancelOutstandingVMTasks(ctx, vm.ID); err != nil {
@@ -1509,7 +1577,7 @@ func (w *Worker) cleanupDeletionArtifacts(ctx context.Context, vm vmRow, node st
 }
 
 func (w *Worker) removeSnapshots(ctx context.Context, vm vmRow, node string) error {
-	snaps, err := w.pve.ListVMSnapshots(ctx, vm.ClusterKey, node, vm.VMID)
+	snaps, err := w.deletion.ListVMSnapshots(ctx, vm.ClusterKey, node, vm.VMID)
 	if err != nil {
 		return err
 	}
@@ -1517,7 +1585,7 @@ func (w *Worker) removeSnapshots(ctx context.Context, vm vmRow, node string) err
 		if snap.Name == "" || snap.Name == "current" {
 			continue
 		}
-		if err := w.pve.DeleteVMSnapshot(ctx, vm.ClusterKey, node, vm.VMID, snap.Name); err != nil {
+		if err := w.deletion.DeleteVMSnapshot(ctx, vm.ClusterKey, node, vm.VMID, snap.Name); err != nil {
 			return fmt.Errorf("delete snapshot %s: %w", snap.Name, err)
 		}
 	}
@@ -1525,12 +1593,12 @@ func (w *Worker) removeSnapshots(ctx context.Context, vm vmRow, node string) err
 }
 
 func (w *Worker) removeBackups(ctx context.Context, vm vmRow, node string) error {
-	storages, err := w.pve.ListBackupStorages(ctx, vm.ClusterKey, node)
+	storages, err := w.deletion.ListBackupStorages(ctx, vm.ClusterKey, node)
 	if err != nil {
 		return err
 	}
 	for _, storage := range storages {
-		items, err := w.pve.ListStorageContent(ctx, vm.ClusterKey, node, storage.Name, vm.VMID, "backup")
+		items, err := w.deletion.ListStorageContent(ctx, vm.ClusterKey, node, storage.Name, vm.VMID, "backup")
 		if err != nil {
 			if isIgnorableBackupScanError(err) {
 				continue
@@ -1541,7 +1609,7 @@ func (w *Worker) removeBackups(ctx context.Context, vm vmRow, node string) error
 			if item.VMID != vm.VMID || item.VolID == "" {
 				continue
 			}
-			if err := w.pve.DeleteStorageContent(ctx, vm.ClusterKey, node, storage.Name, item.VolID); err != nil {
+			if err := w.deletion.DeleteStorageContent(ctx, vm.ClusterKey, node, storage.Name, item.VolID); err != nil {
 				return fmt.Errorf("delete backup %s/%s: %w", storage.Name, item.VolID, err)
 			}
 		}
@@ -1921,92 +1989,74 @@ func (w *Worker) markMissingUnmanagedVMsDeleted(ctx context.Context, clusterKey 
 	return int64(len(missing)), nil
 }
 
-func (w *Worker) markSynced(ctx context.Context, id int64, real map[string]any) error {
+func (w *Worker) markSynced(ctx context.Context, vm vmRow, real map[string]any) error {
 	data, _ := json.Marshal(real)
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vms
 		SET real_status_json = $1, sync_state = 'synced', sync_error = NULL, updated_at = $2
-		WHERE id = $3
-	`, string(data), timestamp(), id)
+		WHERE id = $3 AND version=$4 AND deleted_at IS NULL AND delete_requested_at IS NULL
+	`, string(data), timestamp(), vm.ID, vm.Version)
 	return err
 }
 
-func (w *Worker) markPasswordSynced(ctx context.Context, id int64) error {
-	var raw string
-	if err := w.db.QueryRowContext(ctx, `
-		SELECT config_json
-		FROM vms
-		WHERE id = $1
-	`, id).Scan(&raw); err != nil {
-		return err
-	}
-	cfg := parseJSONMap(raw)
-	cfg["password_synced"] = true
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	_, err = w.db.ExecContext(ctx, `
-		UPDATE vms
-		SET config_json = $1, updated_at = $2
-		WHERE id = $3
-	`, string(data), timestamp(), id)
+func (w *Worker) markPasswordSynced(ctx context.Context, vm vmRow) error {
+	// Do not acknowledge a different password written during the PVE call.
+	_, err := w.control().ExecContext(ctx, `
+ UPDATE vms SET config_json=jsonb_set(config_json::jsonb,'{password_synced}','true')::text,updated_at=$1
+ WHERE id=$2 AND version=$3 AND deleted_at IS NULL AND delete_requested_at IS NULL`, timestamp(), vm.ID, vm.Version)
 	return err
 }
 
-func (w *Worker) markNode(ctx context.Context, id int64, node string) error {
+func (w *Worker) markNode(ctx context.Context, vm vmRow, node string) error {
 	if node == "" {
 		return nil
 	}
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vms
 		SET node = $1, updated_at = $2
-		WHERE id = $3
-	`, node, timestamp(), id)
+		WHERE id = $3 AND version=$4 AND deleted_at IS NULL AND delete_requested_at IS NULL
+	`, node, timestamp(), vm.ID, vm.Version)
 	return err
 }
 
-func (w *Worker) markDeletePending(ctx context.Context, id int64, real map[string]any) error {
+func (w *Worker) markDeletePending(ctx context.Context, vm vmRow, real map[string]any) error {
 	data, _ := json.Marshal(real)
-	_, err := w.db.ExecContext(ctx, `
+	return requireUpdate(w.control().ExecContext(ctx, `
 		UPDATE vms
 		SET real_status_json = $1, sync_state = 'deleting', sync_error = NULL, updated_at = $2
-		WHERE id = $3
-	`, string(data), timestamp(), id)
-	return err
+		WHERE id = $3 AND version = $4 AND deleted_at IS NULL AND delete_requested_at IS NOT NULL AND delete_started_at IS NULL
+	`, string(data), timestamp(), vm.ID, vm.Version))
 }
 
-func (w *Worker) markFailed(ctx context.Context, id int64, message string) error {
-	_, err := w.db.ExecContext(ctx, `
+func (w *Worker) markFailed(ctx context.Context, vm vmRow, message string) error {
+	return requireUpdate(w.control().ExecContext(ctx, `
 		UPDATE vms
 		SET sync_state = 'failed', sync_error = $1, updated_at = $2
-		WHERE id = $3
-	`, message, timestamp(), id)
-	return err
+		WHERE id = $3 AND version = $4 AND deleted_at IS NULL
+	`, message, timestamp(), vm.ID, vm.Version))
 }
 
-func (w *Worker) markDeleted(ctx context.Context, id int64) error {
+func (w *Worker) markDeleted(ctx context.Context, vm vmRow) error {
 	now := timestamp()
 	real, _ := json.Marshal(map[string]any{
 		"intent":         "absent",
 		"power":          "deleted",
 		"last_synced_at": now,
 	})
-	_, err := w.db.ExecContext(ctx, `
+	return requireUpdate(w.control().ExecContext(ctx, `
 		UPDATE vms
 		SET deleted_at = $1, real_status_json = $2, sync_state = 'synced', sync_error = NULL, updated_at = $3
-		WHERE id = $4
-	`, now, string(real), now, id)
-	return err
+		WHERE id = $4 AND version = $5 AND deleted_at IS NULL AND delete_started_at IS NOT NULL
+	`, now, string(real), now, vm.ID, vm.Version))
 }
 
 func (w *Worker) cancelOutstandingVMTasks(ctx context.Context, vmID int64) error {
 	now := timestamp()
-	_, err := w.db.ExecContext(ctx, `
+	_, err := w.control().ExecContext(ctx, `
 		UPDATE vm_tasks
 		SET status = 'canceled', updated_at = $1
 		WHERE vm_id = $2
-		  AND status NOT IN ('done', 'canceled')
+		  AND status NOT IN ('done', 'canceled', 'running')
 	`, now, vmID)
 	return err
 }

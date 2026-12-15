@@ -568,7 +568,7 @@ onBeforeUnmount(() => {
                 <span class="size-1.5 rounded-full bg-warning" aria-hidden="true" />任务队列已暂停
               </Badge>
               <Button
-                v-if="canManageTasks"
+                v-if="canManageTasks && !vm.delete_started_at"
                 variant="outline"
                 size="sm"
                 class="h-7 px-2 text-[11px]"

@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import { RotateCw } from '@lucide/vue'
 import { Button, buttonVariants } from '@/components/ui/button'
 import {
+  ApiError,
   deleteNowVM,
   deleteVM,
   restoreVM,
@@ -55,6 +56,9 @@ async function mutate(key: ActionKey, action: () => Promise<unknown>, successMes
     emit('changed')
     await invalidation
   } catch (error) {
+    if (error instanceof ApiError && error.status === 409) {
+      await invalidateVmQueries(props.vm.id).catch(() => undefined)
+    }
     toastError(error)
   } finally {
     busy.value = null
@@ -118,6 +122,9 @@ function emitAdopt() {
       </Button>
     </template>
 
+    <span v-else-if="vm.delete_started_at" class="text-xs font-medium text-danger" role="status">
+      {{ vm.sync_state === 'failed' ? '删除失败，已不可恢复' : '正在永久删除，无法恢复' }}
+    </span>
     <template v-else-if="isDeletePending">
       <template v-if="canManage">
         <Button

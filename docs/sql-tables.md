@@ -1,6 +1,6 @@
-# SQLite 表结构说明
+# PostgreSQL 表结构说明
 
-本文档描述 Cloud Manage 当前使用的 SQLite 表、主要字段和用途。所有时间字段都以 RFC3339Nano 文本格式存储。
+本文档描述 Cloud Manage 当前使用的 PostgreSQL 表、主要字段和用途。业务时间主要以 RFC3339Nano 文本存储，迁移时间使用 TIMESTAMPTZ。
 
 ## 迁移与版本
 
@@ -148,6 +148,7 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 - `deleted_at`
 - `delete_requested_at`
 - `delete_execute_after`
+- `delete_started_at`（v17，首次不可逆删除前写入，失败和重启后保留）
 - `managed`
 - `task_queue_paused`
 - `metrics_json`

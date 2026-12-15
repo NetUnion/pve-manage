@@ -144,6 +144,7 @@ export interface VM {
   created_at: string
   updated_at: string
   deleted_at?: string | null
+  delete_started_at?: string | null
   delete_requested_at?: string | null
   delete_execute_after?: string | null
   password?: string

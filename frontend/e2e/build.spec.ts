@@ -320,3 +320,16 @@ test('键盘可切换新建 VM 步骤并通过 Escape 返回触发按钮', async
   await expect(dialog).not.toBeVisible()
   await expect(create).toBeFocused()
 })
+
+test('不可逆删除开始后，列表和详情均不能发起恢复', async ({ page }) => {
+  const state = await setup(page)
+  const vm = state.vms.find(item => item.id === 1)!
+  vm.sync_state = 'deleting'
+  vm.delete_requested_at = '2026-12-14T00:00:00Z'
+  vm.delete_started_at = '2026-12-15T00:00:00Z'
+  for (const path of ['/vms', '/vms/1', '/admin/vms']) {
+    await page.goto(path)
+    await expect(page.getByRole('status').filter({ hasText: '正在永久删除，无法恢复' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '恢复删除 alice-web' })).toHaveCount(0)
+  }
+})
