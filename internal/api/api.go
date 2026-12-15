@@ -51,6 +51,11 @@ func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(requestLogger(s.logger))
 	r.Use(noStoreAPIMiddleware)
+	redirectURL := ""
+	if s.config != nil {
+		redirectURL = s.config.OIDC.RedirectURL
+	}
+	r.Use(csrfProtectionMiddleware(redirectURL))
 
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.webui != nil {
@@ -109,15 +114,18 @@ func (s *Server) Handler() http.Handler {
 	r.Patch("/api/security-groups/{name}", s.handlePatchSecurityGroup)
 	r.Delete("/api/security-groups/{name}", s.handleDeleteSecurityGroup)
 	r.Get("/api/templates", s.handleListTemplates)
-	r.Get("/api/admin/vms", s.handleAdminListVMs)
-	r.Get("/api/admin/vm-tasks", s.handleAdminListVMTasks)
-	r.Get("/api/admin/users", s.handleAdminListUsers)
-	r.Get("/api/admin/security-groups", s.handleAdminListSecurityGroups)
-	r.Get("/api/admin/ssh-keys", s.handleAdminListSSHKeys)
-	r.Get("/api/admin/maintenance-tasks", s.handleAdminListMaintenanceTasks)
-	r.Patch("/api/admin/vms/{id}", s.handleAdminPatchVM)
-	r.Post("/api/admin/vms/{id}/adopt", s.handleAdminAdoptVM)
-	r.Patch("/api/admin/vms/{id}/quota-exempt", s.handleAdminSetQuotaExempt)
+	r.Route("/api/admin", func(r chi.Router) {
+		r.Use(s.adminAuthorizationMiddleware)
+		r.Get("/vms", s.handleAdminListVMs)
+		r.Get("/vm-tasks", s.handleAdminListVMTasks)
+		r.Get("/users", s.handleAdminListUsers)
+		r.Get("/security-groups", s.handleAdminListSecurityGroups)
+		r.Get("/ssh-keys", s.handleAdminListSSHKeys)
+		r.Get("/maintenance-tasks", s.handleAdminListMaintenanceTasks)
+		r.Patch("/vms/{id}", s.handleAdminPatchVM)
+		r.Post("/vms/{id}/adopt", s.handleAdminAdoptVM)
+		r.Patch("/vms/{id}/quota-exempt", s.handleAdminSetQuotaExempt)
+	})
 
 	return r
 }

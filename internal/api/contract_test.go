@@ -35,6 +35,7 @@ const (
 
 	contractWindowSeconds = 30 * 24 * 60 * 60
 	contractCookieName    = "pve_contract_session"
+	contractSessionSecret = "isolated-test-only-signing-secret-123456"
 	contractClientSecret  = "contract-test-secret"
 	contractAlicePassword = "alice-secret-password"
 )
@@ -446,7 +447,7 @@ func newContractHandlerWithConfig(t *testing.T, database *sql.DB, customize func
 				Username: "preferred_username",
 				Groups:   "groups",
 			},
-			Session: config.SessionConfig{
+			Session: config.SessionConfig{SessionSecret: contractSessionSecret,
 				CookieName:     contractCookieName,
 				CookieSameSite: "lax",
 				MaxAgeSeconds:  3600,
@@ -549,7 +550,7 @@ func (f *contractFixture) cookie(username string) *http.Cookie {
 		Username: username,
 		Expires:  time.Now().Add(time.Hour).Unix(),
 	})
-	mac := hmac.New(sha256.New, []byte(contractClientSecret))
+	mac := hmac.New(sha256.New, []byte(contractSessionSecret))
 	_, _ = mac.Write(payload)
 	value := base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return &http.Cookie{Name: contractCookieName, Value: value}

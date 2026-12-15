@@ -2,21 +2,11 @@ package db
 
 import (
 	"context"
-	"os"
 	"testing"
 )
 
 func TestMigrateAddsVMTaskAttemptCount(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set, skipping PostgreSQL migration test")
-	}
-
-	database, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := openMigrationTestDatabase(t)
 
 	if err := Migrate(context.Background(), database); err != nil {
 		t.Fatal(err)

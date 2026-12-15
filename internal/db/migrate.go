@@ -6,6 +6,8 @@ import (
 	"fmt"
 )
 
+const migrationLockKey int64 = 0x7076656d69677261
+
 type Migration struct {
 	Version int
 	Name    string
@@ -319,11 +321,7 @@ ALTER TABLE vms
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version INTEGER PRIMARY KEY,
-		name TEXT NOT NULL,
-		applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);`); err != nil {
+	if err := initializeSchemaMigrations(ctx, db); err != nil {
 		return err
 	}
 
@@ -344,6 +342,26 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+func initializeSchemaMigrations(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("lock migration initialization: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type migrationQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -360,6 +378,9 @@ func applyMigration(ctx context.Context, conn *sql.Conn, migration Migration) er
 		}
 	}()
 
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("lock migration %d (%s): %w", migration.Version, migration.Name, err)
+	}
 	applied, err := migrationApplied(ctx, conn, migration.Version)
 	if err != nil {
 		return err

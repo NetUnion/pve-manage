@@ -85,7 +85,9 @@ async function invalidateSecurityGroupQueries() {
     queryClient.invalidateQueries({ queryKey: queryKeys.securityGroups }),
     queryClient.invalidateQueries({ queryKey: queryKeys.vms }),
     queryClient.invalidateQueries({ queryKey: queryKeys.vmDetails }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.session }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminVms }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminSecurityGroups }),
   ])
 }

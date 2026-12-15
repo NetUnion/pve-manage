@@ -45,6 +45,11 @@ type Claims struct {
 }
 
 func NewManager(ctx context.Context, cfg *config.App, db *sql.DB) (*Manager, error) {
+	secret, err := sessionSigningSecret(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	provider, err := oidc.NewProvider(ctx, cfg.OIDC.Issuer)
 	if err != nil {
 		return nil, err
@@ -67,8 +72,15 @@ func NewManager(ctx context.Context, cfg *config.App, db *sql.DB) (*Manager, err
 			RedirectURL:  cfg.OIDC.RedirectURL,
 			Scopes:       scopes,
 		},
-		secret: []byte(cfg.OIDC.ClientSecret),
+		secret: secret,
 	}, nil
+}
+
+func sessionSigningSecret(cfg *config.App) ([]byte, error) {
+	if err := cfg.OIDC.ValidateSecrets(); err != nil {
+		return nil, err
+	}
+	return []byte(cfg.OIDC.Session.SessionSecret), nil
 }
 
 func (m *Manager) LoginURL() string {
@@ -78,7 +90,10 @@ func (m *Manager) LoginURL() string {
 
 func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	state := randomString(32)
-	setSignedCookie(w, m.cfg.OIDC.Session.CookieName+"_state", state, m.secret, 10*time.Minute, true, m.cookieSameSite())
+	if err := setSignedCookie(w, m.cfg.OIDC.Session.CookieName+"_state", state, m.secret, 10*time.Minute, m.cfg.OIDC.Session.CookieSecure, m.cookieSameSite()); err != nil {
+		http.Error(w, "set oauth state failed", http.StatusInternalServerError)
+		return
+	}
 	http.Redirect(w, r, m.oauth2.AuthCodeURL(state, oauth2.AccessTypeOffline), http.StatusFound)
 }
 
@@ -139,7 +154,10 @@ func (m *Manager) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setSignedCookie(w, m.cfg.OIDC.Session.CookieName, claims.Username, m.secret, m.cfg.SessionDuration(), m.cfg.OIDC.Session.CookieSecure, m.cookieSameSite())
+	if err := setSignedCookie(w, m.cfg.OIDC.Session.CookieName, claims.Username, m.secret, m.cfg.SessionDuration(), m.cfg.OIDC.Session.CookieSecure, m.cookieSameSite()); err != nil {
+		http.Error(w, "set session failed", http.StatusInternalServerError)
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     m.cfg.OIDC.Session.CookieName + "_state",
 		Value:    "",
@@ -352,7 +370,10 @@ func randomString(n int) string {
 	return string(b)
 }
 
-func setSignedCookie(w http.ResponseWriter, name, value string, secret []byte, ttl time.Duration, secure bool, sameSite http.SameSite) {
+func setSignedCookie(w http.ResponseWriter, name, value string, secret []byte, ttl time.Duration, secure bool, sameSite http.SameSite) error {
+	if len(secret) == 0 {
+		return errors.New("session secret must not be empty")
+	}
 	payload := Session{
 		Username: value,
 		Expires:  time.Now().Add(ttl).Unix(),
@@ -370,9 +391,13 @@ func setSignedCookie(w http.ResponseWriter, name, value string, secret []byte, t
 		Expires:  time.Now().Add(ttl),
 		MaxAge:   int(ttl.Seconds()),
 	})
+	return nil
 }
 
 func verifySignedCookie(value string, secret []byte) (string, bool) {
+	if len(secret) == 0 {
+		return "", false
+	}
 	parts := strings.Split(value, ".")
 	if len(parts) != 2 {
 		return "", false
@@ -393,7 +418,7 @@ func verifySignedCookie(value string, secret []byte) (string, bool) {
 	if err := json.Unmarshal(raw, &session); err != nil {
 		return "", false
 	}
-	if time.Now().Unix() > session.Expires {
+	if session.Expires <= time.Now().Unix() {
 		return "", false
 	}
 	return session.Username, true

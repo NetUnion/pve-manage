@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -110,6 +111,7 @@ type OIDCClaims struct {
 }
 
 type SessionConfig struct {
+	SessionSecret  string `yaml:"session_secret"`
 	CookieName     string `yaml:"cookie_name"`
 	CookieSecure   bool   `yaml:"cookie_secure"`
 	CookieSameSite string `yaml:"cookie_same_site"`
@@ -230,14 +232,25 @@ func (a *App) Validate() error {
 	if a.OIDC.Claims.Username == "" || a.OIDC.Claims.Groups == "" {
 		return errors.New("oidc username and groups claims are required")
 	}
-	if a.OIDC.Session.CookieName == "" {
-		return errors.New("oidc session cookie_name is required")
+	if err := a.OIDC.ValidateSecrets(); err != nil {
+		return err
+	}
+	if err := (&http.Cookie{
+		Name:  a.OIDC.Session.CookieName,
+		Value: "session",
+		Path:  "/",
+	}).Valid(); err != nil {
+		return fmt.Errorf("oidc session cookie_name is invalid: %w", err)
 	}
 	if a.OIDC.Session.MaxAgeSeconds <= 0 {
 		return errors.New("oidc session max_age_seconds must be positive")
 	}
-	if !slices.Contains([]string{"lax", "strict", "none"}, strings.ToLower(a.OIDC.Session.CookieSameSite)) {
+	cookieSameSite := strings.ToLower(a.OIDC.Session.CookieSameSite)
+	if !slices.Contains([]string{"lax", "strict", "none"}, cookieSameSite) {
 		return errors.New("oidc session cookie_same_site must be lax, strict, or none")
+	}
+	if cookieSameSite == "none" && !a.OIDC.Session.CookieSecure {
+		return errors.New("oidc session cookie_secure must be true when cookie_same_site is none")
 	}
 
 	for clusterKey := range a.Root.Cluster {
@@ -348,4 +361,15 @@ func loadYAML[T any](path string) (T, error) {
 	}
 
 	return out, nil
+}
+
+func (o OIDC) ValidateSecrets() error {
+	key := strings.TrimSpace(o.Session.SessionSecret)
+	if len(key) < 32 || key == strings.Repeat(key[:1], len(key)) {
+		return errors.New("oidc session session_secret must contain at least 32 bytes of independent random data")
+	}
+	if strings.TrimSpace(o.ClientSecret) == "" || strings.TrimSpace(o.ClientSecret) == key {
+		return errors.New("oidc client_secret must be nonempty and independent of session_secret")
+	}
+	return nil
 }
