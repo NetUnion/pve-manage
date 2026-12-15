@@ -110,13 +110,15 @@ OIDC 回调入口。登录完成后写入会话并返回前端。
 
 - owner 可见
 - shared user 可见
-- admin 可见
+- admin 也遵循同样的 owner/shared 规则；全量清单使用 `GET /api/admin/vms`
 
 返回：
 
 ```json
 { "items": [VM, ...] }
 ```
+
+列表项保留编辑和监控摘要所需的 `config`、`sshkeys`、`shared_usernames`、`real_status` 与 `metrics` 等字段，但不包含完整 `metrics_history`。无历史采样时不返回 `metrics`。完整历史仅由详情接口按需返回。
 
 ### `POST /api/vms`
 
@@ -166,9 +168,12 @@ OIDC 回调入口。登录完成后写入会话并返回前端。
 {
   ...VM,
   "password": "...",
+  "metrics_history": [ ... ],
   "tasks": [ ... ]
 }
 ```
+
+`metrics_history` 包含完整的 CPU、内存、磁盘读写和网络采样。只有详情鉴权通过后才读取；`password` 和 `console_url` 仍仅返回给 owner。
 
 ### `PATCH /api/vms/{id}`
 
@@ -332,7 +337,7 @@ worker 对任务初次失败最多自动重试 5 次，重试间隔依次为 1�
 
 ### `GET /api/admin/vms`
 
-返回全量 VM，包括 unmanaged inventory。
+返回全量未删除 VM，包括 unmanaged inventory。每项的 `metrics` 为全部历史采样的算术平均值，包含 `window_seconds`（30 天）、`samples`、`cpu`、`memory`、`disk_io` 和 `network`；无采样时省略。列表不返回完整 `metrics_history`。
 
 ### `PATCH /api/admin/vms/{id}`
 

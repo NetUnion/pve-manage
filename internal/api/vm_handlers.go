@@ -187,7 +187,7 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "invalid vm id")
 		return
 	}
-	vm, err := s.loadVMRow(r.Context(), id)
+	vm, err := s.loadVMMeta(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.jsonError(w, http.StatusNotFound, "vm not found")
@@ -200,6 +200,18 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "permission denied")
 		return
 	}
+	isOwner := current.Username == vm.OwnerUsername
+	password, metricsHistory, err := s.loadVMMetricsAndPassword(r.Context(), vm.ID, isOwner)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.jsonError(w, http.StatusNotFound, "vm not found")
+			return
+		}
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	vm.Password = password
+	vm.MetricsHistory = metricsHistory
 	tasks, err := s.loadVMTasks(r.Context(), vm.ID)
 	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
@@ -237,7 +249,7 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 			MetricsHistory:     vm.MetricsHistory,
 		},
 		Password: func() string {
-			if current.Username == vm.OwnerUsername {
+			if isOwner {
 				return vm.Password
 			}
 			return ""

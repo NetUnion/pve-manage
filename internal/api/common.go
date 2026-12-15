@@ -32,6 +32,7 @@ var (
 const (
 	nodePlacementCPUWeight = 0.35
 	nodePlacementMemWeight = 0.65
+	vmMetricsWindowSeconds = 30 * 24 * 60 * 60
 )
 
 type apiError struct {
@@ -964,6 +965,66 @@ func templateNodeFromRealStatus(raw json.RawMessage) string {
 	return strings.TrimSpace(node)
 }
 
+const vmBaseSelectColumns = `v.id, v.owner_username, v.cluster_key, v.vmid, v.vmname, v.ip, v.node, v.target_node,
+	v.sshkeys_json, v.shared_usernames_json, v.security_group_name, v.uestc_restricted, v.quota_exempt, v.managed,
+	v.task_queue_paused, v.config_json, v.prefer_status_json, v.real_status_json, v.sync_state, v.sync_error, v.version,
+	v.created_at, v.updated_at, v.deleted_at, v.delete_requested_at, v.delete_execute_after`
+
+type vmScanBuffers struct {
+	sshkeys, shared                                  string
+	configRaw, preferRaw, realRaw                    string
+	node, targetNode                                 sql.NullString
+	deletedAt, deleteRequestedAt, deleteExecuteAfter sql.NullString
+}
+
+func (item *vmSummary) baseScanDest(buf *vmScanBuffers) []any {
+	return []any{
+		&item.ID,
+		&item.OwnerUsername,
+		&item.ClusterKey,
+		&item.VMID,
+		&item.VMName,
+		&item.IP,
+		&buf.node,
+		&buf.targetNode,
+		&buf.sshkeys,
+		&buf.shared,
+		&item.SecurityGroupName,
+		&item.UESTCRestricted,
+		&item.QuotaExempt,
+		&item.Managed,
+		&item.TaskQueuePaused,
+		&buf.configRaw,
+		&buf.preferRaw,
+		&buf.realRaw,
+		&item.SyncState,
+		&item.SyncError,
+		&item.Version,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+		&buf.deletedAt,
+		&buf.deleteRequestedAt,
+		&buf.deleteExecuteAfter,
+	}
+}
+
+func (buf *vmScanBuffers) apply(item *vmSummary) {
+	if buf.node.Valid {
+		item.Node = buf.node.String
+	}
+	if buf.targetNode.Valid {
+		item.TargetNode = buf.targetNode.String
+	}
+	item.Config = rawJSONFromString(buf.configRaw)
+	item.PreferStatus = rawJSONFromString(buf.preferRaw)
+	item.RealStatus = rawJSONFromString(buf.realRaw)
+	item.SSHKeys = parseJSONStrings(buf.sshkeys)
+	item.SharedUsernames = parseJSONStrings(buf.shared)
+	item.DeletedAt = parseNullableTime(buf.deletedAt)
+	item.DeleteRequestedAt = parseNullableTime(buf.deleteRequestedAt)
+	item.DeleteExecuteAfter = parseNullableTime(buf.deleteExecuteAfter)
+}
+
 func (s *Server) loadVMRow(ctx context.Context, id int64) (*vmSummary, error) {
 	return loadVMRow(ctx, s.db, id)
 }
@@ -973,67 +1034,50 @@ type vmRowQuerier interface {
 }
 
 func loadVMRow(ctx context.Context, q vmRowQuerier, id int64) (*vmSummary, error) {
-	row := q.QueryRowContext(ctx, `
-		SELECT id, owner_username, cluster_key, vmid, vmname, ip, node, target_node, password, sshkeys_json, shared_usernames_json,
-		       security_group_name, uestc_restricted, quota_exempt, managed, task_queue_paused, config_json, prefer_status_json, real_status_json,
-		       sync_state, sync_error, version, created_at, updated_at, deleted_at, delete_requested_at, delete_execute_after, metrics_json
-		FROM vms
-		WHERE id = $1
-	`, id)
+	row := q.QueryRowContext(ctx, `SELECT `+vmBaseSelectColumns+`, v.password, v.metrics_json
+		FROM vms v
+		WHERE v.id = $1`, id)
 
 	var item vmSummary
-	var sshkeys, shared string
-	var configRaw, preferRaw, realRaw, metricsRaw string
-	var node, targetNode sql.NullString
-	var deletedAt, deleteRequestedAt, deleteExecuteAfter sql.NullString
-	if err := row.Scan(
-		&item.ID,
-		&item.OwnerUsername,
-		&item.ClusterKey,
-		&item.VMID,
-		&item.VMName,
-		&item.IP,
-		&node,
-		&targetNode,
-		&item.Password,
-		&sshkeys,
-		&shared,
-		&item.SecurityGroupName,
-		&item.UESTCRestricted,
-		&item.QuotaExempt,
-		&item.Managed,
-		&item.TaskQueuePaused,
-		&configRaw,
-		&preferRaw,
-		&realRaw,
-		&item.SyncState,
-		&item.SyncError,
-		&item.Version,
-		&item.CreatedAt,
-		&item.UpdatedAt,
-		&deletedAt,
-		&deleteRequestedAt,
-		&deleteExecuteAfter,
-		&metricsRaw,
-	); err != nil {
+	var buf vmScanBuffers
+	var metricsRaw string
+	dest := append(item.baseScanDest(&buf), &item.Password, &metricsRaw)
+	if err := row.Scan(dest...); err != nil {
 		return nil, err
 	}
-	if node.Valid {
-		item.Node = node.String
-	}
-	if targetNode.Valid {
-		item.TargetNode = targetNode.String
-	}
-	item.Config = rawJSONFromString(configRaw)
-	item.PreferStatus = rawJSONFromString(preferRaw)
-	item.RealStatus = rawJSONFromString(realRaw)
-	item.SSHKeys = parseJSONStrings(sshkeys)
-	item.SharedUsernames = parseJSONStrings(shared)
-	item.DeletedAt = parseNullableTime(deletedAt)
-	item.DeleteRequestedAt = parseNullableTime(deleteRequestedAt)
-	item.DeleteExecuteAfter = parseNullableTime(deleteExecuteAfter)
+	buf.apply(&item)
 	item.MetricsHistory = parseVMMetricPoints(metricsRaw)
 	return &item, nil
+}
+
+func (s *Server) loadVMMeta(ctx context.Context, id int64) (*vmSummary, error) {
+	return loadVMMeta(ctx, s.db, id)
+}
+
+func loadVMMeta(ctx context.Context, q vmRowQuerier, id int64) (*vmSummary, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+vmBaseSelectColumns+`
+		FROM vms v
+		WHERE v.id = $1`, id)
+
+	var item vmSummary
+	var buf vmScanBuffers
+	if err := row.Scan(item.baseScanDest(&buf)...); err != nil {
+		return nil, err
+	}
+	buf.apply(&item)
+	return &item, nil
+}
+
+func (s *Server) loadVMMetricsAndPassword(ctx context.Context, id int64, includePassword bool) (string, []vmMetricPoint, error) {
+	var password, metricsRaw string
+	if includePassword {
+		if err := s.db.QueryRowContext(ctx, `SELECT password, metrics_json FROM vms WHERE id = $1`, id).Scan(&password, &metricsRaw); err != nil {
+			return "", nil, err
+		}
+	} else if err := s.db.QueryRowContext(ctx, `SELECT metrics_json FROM vms WHERE id = $1`, id).Scan(&metricsRaw); err != nil {
+		return "", nil, err
+	}
+	return password, parseVMMetricPoints(metricsRaw), nil
 }
 
 func (s *Server) visibleVM(ctx context.Context, id int64, user *model.User) (*vmSummary, error) {
@@ -1230,14 +1274,56 @@ func (s *Server) listAllVMs(ctx context.Context) ([]vmSummary, error) {
 }
 
 func (s *Server) listVMs(ctx context.Context, current *model.User, includeAll bool) ([]vmSummary, error) {
+	where := `v.deleted_at IS NULL`
+	args := make([]any, 0, 1)
+	if !includeAll {
+		if current == nil || current.Username == "" {
+			return []vmSummary{}, nil
+		}
+		where += ` AND v.managed = 1
+			AND (v.owner_username = $1
+				OR CASE
+					WHEN v.shared_usernames_json IS NULL OR btrim(v.shared_usernames_json, E' \t\r\n') IN ('', 'null') THEN false
+					WHEN jsonb_typeof(v.shared_usernames_json::jsonb) <> 'array' THEN false
+					WHEN EXISTS (
+						SELECT 1
+						FROM jsonb_array_elements(v.shared_usernames_json::jsonb) AS shared_username(value)
+						WHERE jsonb_typeof(shared_username.value) NOT IN ('string', 'null')
+					) THEN false
+					ELSE v.shared_usernames_json::jsonb @> jsonb_build_array($1::text)
+				END)`
+		args = append(args, current.Username)
+	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, owner_username, cluster_key, vmid, vmname, ip, node, target_node, password, sshkeys_json, shared_usernames_json,
-		       security_group_name, uestc_restricted, quota_exempt, managed, config_json, prefer_status_json, real_status_json,
-		       sync_state, sync_error, version, created_at, updated_at, deleted_at, delete_requested_at, delete_execute_after, metrics_json
-		FROM vms
-		WHERE deleted_at IS NULL
-		ORDER BY cluster_key, vmid
-	`)
+		SELECT `+vmBaseSelectColumns+`,
+		       COALESCE(v.metrics_samples, m.samples) AS samples,
+		       COALESCE(v.metrics_cpu, m.cpu_sum) AS cpu,
+		       COALESCE(v.metrics_memory, m.memory_sum) AS memory,
+		       COALESCE(v.metrics_disk_io, m.disk_io_sum) AS disk_io,
+		       COALESCE(v.metrics_network, m.network_sum) AS network,
+		       v.metrics_samples IS NOT NULL AS has_stored_metrics
+		FROM vms v
+		LEFT JOIN LATERAL (
+			SELECT count(*)::int AS samples,
+			       sum(p.cpu) AS cpu_sum,
+			       sum(p.memory) AS memory_sum,
+			       sum(p.disk_io) AS disk_io_sum,
+			       sum(p.network) AS network_sum
+			FROM json_to_recordset(
+				CASE
+					-- The outer join condition alone does not prevent this set function
+					-- from reading metrics_json when a stored summary is available.
+					WHEN v.metrics_samples IS NOT NULL THEN '[]'::json
+					WHEN v.metrics_json IS NULL THEN '[]'::json
+					WHEN left(v.metrics_json, 1) = '[' THEN v.metrics_json::json
+					WHEN btrim(v.metrics_json, E' \t\r\n') IN ('', 'null') THEN '[]'::json
+					ELSE v.metrics_json::json
+				END
+			) AS p(cpu double precision, memory double precision, disk_io double precision, network double precision)
+		) m ON v.metrics_samples IS NULL
+		WHERE `+where+`
+		ORDER BY v.cluster_key, v.vmid
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1246,61 +1332,52 @@ func (s *Server) listVMs(ctx context.Context, current *model.User, includeAll bo
 	items := make([]vmSummary, 0)
 	for rows.Next() {
 		var item vmSummary
-		var sshkeys, shared string
-		var configRaw, preferRaw, realRaw, metricsRaw string
-		var node, targetNode sql.NullString
-		var deletedAt, deleteRequestedAt, deleteExecuteAfter sql.NullString
-		if err := rows.Scan(
-			&item.ID,
-			&item.OwnerUsername,
-			&item.ClusterKey,
-			&item.VMID,
-			&item.VMName,
-			&item.IP,
-			&node,
-			&targetNode,
-			&item.Password,
-			&sshkeys,
-			&shared,
-			&item.SecurityGroupName,
-			&item.UESTCRestricted,
-			&item.QuotaExempt,
-			&item.Managed,
-			&configRaw,
-			&preferRaw,
-			&realRaw,
-			&item.SyncState,
-			&item.SyncError,
-			&item.Version,
-			&item.CreatedAt,
-			&item.UpdatedAt,
-			&deletedAt,
-			&deleteRequestedAt,
-			&deleteExecuteAfter,
-			&metricsRaw,
-		); err != nil {
+		var buf vmScanBuffers
+		var samples sql.NullInt64
+		var cpuValue, memoryValue, diskIOValue, networkValue sql.NullFloat64
+		var hasStoredMetrics bool
+		dest := append(item.baseScanDest(&buf), &samples, &cpuValue, &memoryValue, &diskIOValue, &networkValue, &hasStoredMetrics)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		if node.Valid {
-			item.Node = node.String
+		buf.apply(&item)
+		if hasStoredMetrics {
+			item.Metrics = vmMetricsFromStored(samples, cpuValue, memoryValue, diskIOValue, networkValue)
+		} else {
+			item.Metrics = vmMetricsFromAggregate(samples, cpuValue, memoryValue, diskIOValue, networkValue)
 		}
-		if targetNode.Valid {
-			item.TargetNode = targetNode.String
-		}
-		item.Config = rawJSONFromString(configRaw)
-		item.PreferStatus = rawJSONFromString(preferRaw)
-		item.RealStatus = rawJSONFromString(realRaw)
-		item.SSHKeys = parseJSONStrings(sshkeys)
-		item.SharedUsernames = parseJSONStrings(shared)
-		item.DeletedAt = parseNullableTime(deletedAt)
-		item.DeleteRequestedAt = parseNullableTime(deleteRequestedAt)
-		item.DeleteExecuteAfter = parseNullableTime(deleteExecuteAfter)
-		item.MetricsHistory = parseVMMetricPoints(metricsRaw)
-		if includeAll || (item.Managed && current != nil && (current.Username == item.OwnerUsername || containsString(item.SharedUsernames, current.Username))) {
-			items = append(items, item)
-		}
+		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func vmMetricsFromStored(samples sql.NullInt64, cpu, memory, diskIO, network sql.NullFloat64) *vmMetrics {
+	if !samples.Valid || samples.Int64 <= 0 {
+		return nil
+	}
+	return &vmMetrics{
+		WindowSeconds: vmMetricsWindowSeconds,
+		Samples:       int(samples.Int64),
+		CPU:           cpu.Float64,
+		Memory:        memory.Float64,
+		DiskIO:        diskIO.Float64,
+		Network:       network.Float64,
+	}
+}
+
+func vmMetricsFromAggregate(samples sql.NullInt64, cpuSum, memorySum, diskIOSum, networkSum sql.NullFloat64) *vmMetrics {
+	if !samples.Valid || samples.Int64 <= 0 {
+		return nil
+	}
+	count := float64(samples.Int64)
+	return &vmMetrics{
+		WindowSeconds: vmMetricsWindowSeconds,
+		Samples:       int(samples.Int64),
+		CPU:           cpuSum.Float64 / count,
+		Memory:        memorySum.Float64 / count,
+		DiskIO:        diskIOSum.Float64 / count,
+		Network:       networkSum.Float64 / count,
+	}
 }
 
 func (vm *vmSummary) SharedUsernamesToJSON() string {

@@ -1642,16 +1642,55 @@ func vmMetricsFromRRD(points []pve.VMRRDPoint) []vmMetricPoint {
 	return metrics
 }
 
+type vmMetricsSummary struct {
+	Samples int
+	CPU     float64
+	Memory  float64
+	DiskIO  float64
+	Network float64
+}
+
+func summarizeVMMetricPoints(points []vmMetricPoint) (vmMetricsSummary, bool) {
+	if len(points) == 0 {
+		return vmMetricsSummary{}, false
+	}
+	var cpuSum, memorySum, diskIOSum, networkSum float64
+	for _, point := range points {
+		cpuSum += point.CPU
+		memorySum += point.Memory
+		diskIOSum += point.DiskIO
+		networkSum += point.Network
+	}
+	samples := len(points)
+	count := float64(samples)
+	return vmMetricsSummary{
+		Samples: samples,
+		CPU:     cpuSum / count,
+		Memory:  memorySum / count,
+		DiskIO:  diskIOSum / count,
+		Network: networkSum / count,
+	}, true
+}
+
 func (w *Worker) replaceVMMetrics(ctx context.Context, vmID int64, metrics []vmMetricPoint, now string) error {
 	data, err := json.Marshal(metrics)
 	if err != nil {
 		return err
 	}
+	var samples, cpu, memory, diskIO, network any
+	if summary, ok := summarizeVMMetricPoints(metrics); ok {
+		samples = summary.Samples
+		cpu = summary.CPU
+		memory = summary.Memory
+		diskIO = summary.DiskIO
+		network = summary.Network
+	}
 	_, err = w.db.ExecContext(ctx, `
 		UPDATE vms
-		SET metrics_json = $1, updated_at = $2
-		WHERE id = $3
-	`, string(data), now, vmID)
+		SET metrics_json = $1, metrics_samples = $2, metrics_cpu = $3, metrics_memory = $4,
+		    metrics_disk_io = $5, metrics_network = $6, updated_at = $7
+		WHERE id = $8
+	`, string(data), samples, cpu, memory, diskIO, network, now, vmID)
 	return err
 }
 

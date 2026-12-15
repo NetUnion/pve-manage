@@ -50,6 +50,7 @@ func NewServer(ctx context.Context, logger *slog.Logger, cfg *config.App, db *sq
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(requestLogger(s.logger))
+	r.Use(noStoreAPIMiddleware)
 
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.webui != nil {
@@ -184,6 +185,15 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			Storage:       storage,
 			SecurityGroup: sgCount,
 		},
+	})
+}
+
+func noStoreAPIMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

@@ -290,6 +290,18 @@ ALTER TABLE vms ADD COLUMN quota_exempt INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE vm_tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		Version: 16,
+		Name:    "vm_metrics_summary",
+		SQL: `
+ALTER TABLE vms
+    ADD COLUMN metrics_samples INTEGER,
+    ADD COLUMN metrics_cpu DOUBLE PRECISION,
+    ADD COLUMN metrics_memory DOUBLE PRECISION,
+    ADD COLUMN metrics_disk_io DOUBLE PRECISION,
+    ADD COLUMN metrics_network DOUBLE PRECISION;
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

@@ -151,6 +151,11 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 - `managed`
 - `task_queue_paused`
 - `metrics_json`
+- `metrics_samples`
+- `metrics_cpu`
+- `metrics_memory`
+- `metrics_disk_io`
+- `metrics_network`
 
 关键说明：
 
@@ -176,6 +181,7 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 - `managed`：是否被 Cloud Manage 接管。
 - `task_queue_paused`：任务队列是否暂停。
 - `metrics_json`：最近采集到的指标历史。
+- `metrics_samples / metrics_cpu / metrics_memory / metrics_disk_io / metrics_network`：与历史在同一更新中写入的可空紧凑摘要，分别表示采样数及四项算术平均；空历史五列均为 `NULL`。列表优先读取摘要，尚未再次采集的旧记录由 PostgreSQL 从历史兼容聚合。
 
 主要索引：
 
