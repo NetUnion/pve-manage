@@ -30,4 +30,14 @@ func TestRestoreDeletionBarrier(t *testing.T) {
 	}
 	request(http.MethodPost, "/restore", 409)
 	request(http.MethodPost, "/delete-now", 409)
+	var taskID int64
+	if err := f.db.QueryRow(`UPDATE vm_tasks SET status='failed' WHERE id=(SELECT max(id) FROM vm_tasks WHERE vm_id=$1 AND kind='delete') RETURNING id`, id).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodPost, fmt.Sprintf("/tasks/%d/retry", taskID), 200)
+	request(http.MethodPost, "/restore", 409)
+	var protected bool
+	if err := f.db.QueryRow(`SELECT t.status='pending' AND v.delete_started_at IS NOT NULL FROM vm_tasks t JOIN vms v ON v.id=t.vm_id WHERE t.id=$1`, taskID).Scan(&protected); err != nil || !protected {
+		t.Fatal("manual retry lost barrier", err)
+	}
 }
