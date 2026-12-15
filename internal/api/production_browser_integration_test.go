@@ -86,7 +86,7 @@ func newRealBrowserOIDC(t *testing.T) *realBrowserOIDC {
 </form></main></body></html>`)),
 	}
 	provider.server = httptest.NewServer(http.HandlerFunc(provider.serveHTTP))
-	provider.issuer = provider.server.URL
+	provider.issuer = strings.Replace(provider.server.URL, "127.0.0.1", "localhost", 1)
 	t.Cleanup(provider.server.Close)
 	return provider
 }
@@ -321,6 +321,10 @@ func TestProductionBrowserIntegration(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("production browser integration failed: %v", runErr)
 	}
+	var created, provision int
+	if err := database.QueryRow(`SELECT COUNT(DISTINCT v.id),count(t.id) FROM vms v LEFT JOIN vm_tasks t ON v.id=t.vm_id AND t.kind='provision' WHERE v.owner_username='creator'`).Scan(&created, &provision); err != nil || created != 1 || provision != 1 {
+		t.Fatalf("VMs=%d provision=%d err=%v", created, provision, err)
+	}
 }
 
 func newRealBrowserServer(t *testing.T, provider *realBrowserOIDC, database *sql.DB, maxAge int) *httptest.Server {
@@ -395,7 +399,7 @@ claims:
 session:
   cookie_name: %q
   cookie_secure: false
-  cookie_same_site: lax
+  cookie_same_site: strict
   max_age_seconds: %d
   session_secret: %q
 `, issuer, realBrowserClientID, realBrowserClientSecret, baseURL+"/auth/callback", realBrowserCookieName, maxAge, realBrowserRandom())
@@ -446,7 +450,7 @@ func assertRealBrowserProductionAssets(t *testing.T, baseURL string) {
 func seedRealBrowserVMs(t *testing.T, database *sql.DB) map[string]int64 {
 	t.Helper()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, username := range []string{"owner-user", "shared-user", "other-user", "removable-user"} {
+	for _, username := range []string{"owner-user", "shared-user", "other-user", "removable-user", "creator"} {
 		if _, err := database.ExecContext(t.Context(), `
 			INSERT INTO users(username, email, name, groups_json, is_active, is_admin, created_at, updated_at)
 			VALUES($1, $2, $3, '["limited"]', 1, 0, $4, $4)
@@ -455,6 +459,14 @@ func seedRealBrowserVMs(t *testing.T, database *sql.DB) map[string]int64 {
 		}
 	}
 
+	if _, err := database.Exec(`INSERT INTO security_groups(owner_username,name,rules_json,policy_in,policy_out,created_at,updated_at)
+ VALUES('creator','default-sg','[]','accept','accept',$1,$1)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO templates(cluster_key,template_vmid,name,real_status_json,last_seen_at,created_at,updated_at)
+ VALUES('alpha',9001,'base','{"target_node":"pve-a"}',$1,$1,$1)`, now); err != nil {
+		t.Fatal(err)
+	}
 	type vmSeed struct {
 		name        string
 		vmid        int

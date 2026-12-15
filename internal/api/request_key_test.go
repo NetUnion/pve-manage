@@ -26,14 +26,19 @@ func TestPowerRetryKeyAndQueueCoalescing(t *testing.T) {
 	send("reboot", "first", 200)
 	send("reboot", "first", 409)
 	send("reboot", "", 200)
+	if _, err := f.db.Exec("UPDATE vm_tasks SET status='done' WHERE vm_id=$1 AND kind='power'", id); err != nil {
+		t.Fatal(err)
+	}
+	send("reboot", "first", 409)
 	send("stopped", "second", 200)
+	send("running", "start", 200)
 	send("reboot", "third", 200)
 	var desired string
 	if err := f.db.QueryRow("SELECT prefer_status_json::jsonb->>'power' FROM vms WHERE id=$1", id).Scan(&desired); err != nil || desired != "running" {
 		t.Fatalf("desired power after reboot: %q, %v", desired, err)
 	}
 	var n int
-	if err := f.db.QueryRow("SELECT count(*) FROM vm_tasks WHERE vm_id=$1 AND kind='power'", id).Scan(&n); err != nil || n != 3 {
+	if err := f.db.QueryRow("SELECT count(*) FROM vm_tasks WHERE vm_id=$1 AND kind='power'", id).Scan(&n); err != nil || n != 4 {
 		t.Fatal(err, n)
 	}
 }

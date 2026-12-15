@@ -1,3 +1,4 @@
+import { beginVMIntent, setVMAccount } from '../lib/vmIntent'
 import './style.css'
 
 type OptionItem = {
@@ -87,6 +88,7 @@ type VM = {
   updated_at: string
   deleted_at?: string | null
   delete_requested_at?: string | null
+  delete_started_at?: string | null
   delete_execute_after?: string | null
   password?: string
   console_url?: string
@@ -921,6 +923,7 @@ async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   }
   beginLoading()
   try {
+    const finish = await beginVMIntent(path, opts.method, opts.body, headers)
     const res = await fetch(apiPath(path), {
       credentials: 'same-origin',
       ...opts,
@@ -928,6 +931,7 @@ async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
     })
     if (!res.ok) {
       const text = await res.text()
+      finish?.(res.status)
       let message = text || res.statusText
       try {
         const parsed = JSON.parse(text)
@@ -940,9 +944,12 @@ async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
       throw new Error(message)
     }
     if (res.status === 204) {
+      finish?.(res.status)
       return undefined as T
     }
-    return (await res.json()) as T
+    const result = (await res.json()) as T
+    finish?.(res.status)
+    return result
   } finally {
     endLoading()
   }
@@ -1117,10 +1124,11 @@ function isDeletePending(vm: VM): boolean {
 
 function rowActions(vm: VM, allowAdminIp = false): string {
   if (isDeletePending(vm)) {
-    const canRestore = userOwns(vm) || state.me?.is_admin
+    const canRestore = !vm.delete_started_at && (userOwns(vm) || state.me?.is_admin)
     return `
       <div class="row-actions">
         <button class="btn btn-mini" data-action="detail" data-id="${vm.id}">详情</button>
+        ${vm.delete_started_at ? '<span>已进入不可恢复的删除阶段</span>' : ''}
         ${canRestore ? `<button class="btn btn-mini btn-warn" data-action="delete-now" data-id="${vm.id}">立即删除</button>` : ''}
         ${canRestore ? `<button class="btn btn-mini btn-warn" data-action="restore-delete" data-id="${vm.id}">恢复删除</button>` : ''}
       </div>
@@ -2831,6 +2839,7 @@ function currentSSHKeyById(id: number): SSHKey | undefined {
 async function loadMe() {
   try {
     state.me = await api<Me>('/api/me')
+    setVMAccount(state.me.username)
   } catch {
     state.me = null
   }

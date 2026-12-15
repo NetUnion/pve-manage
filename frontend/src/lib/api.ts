@@ -1,3 +1,4 @@
+import { beginVMIntent, setVMAccount } from './vmIntent'
 import type {
   AdoptVmInput,
   ConfigOptions,
@@ -56,6 +57,7 @@ export async function api<T>(path: string, options: ApiRequestInit = {}): Promis
     }
   }
 
+  const finish = await beginVMIntent(path, options.method, body, headers)
   let response: Response
   try {
     response = await fetch(path, {
@@ -76,6 +78,7 @@ export async function api<T>(path: string, options: ApiRequestInit = {}): Promis
   }
 
   const payload = await responsePayload(response)
+  finish?.(response.status)
   if (!response.ok) {
     const serverMessage = typeof payload === 'object' && payload !== null && 'error' in payload && typeof payload.error === 'string'
       ? payload.error
@@ -89,7 +92,11 @@ function querySessionExpired() {
   unauthorizedHandler?.()
 }
 
-export const getMe = () => api<Me>('/api/me')
+export const getMe = async () => {
+  const me = await api<Me>('/api/me')
+  setVMAccount(me.username)
+  return me
+}
 export const getConfigOptions = () => api<ConfigOptions>('/api/config/options')
 export const listVMs = () => api<Items<VM>>('/api/vms')
 export const getVM = (id: number) => api<VM>(`/api/vms/${id}`)

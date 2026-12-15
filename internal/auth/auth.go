@@ -90,7 +90,7 @@ func (m *Manager) LoginURL() string {
 
 func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	state := randomString(32)
-	if err := setSignedCookie(w, m.cfg.OIDC.Session.CookieName+"_state", state, m.secret, 10*time.Minute, m.cfg.OIDC.Session.CookieSecure, m.cookieSameSite()); err != nil {
+	if err := setSignedCookie(w, m.cfg.OIDC.Session.CookieName+"_state", state, m.secret, 10*time.Minute, m.cfg.OIDC.Session.CookieSecure, http.SameSiteLaxMode); err != nil {
 		http.Error(w, "set oauth state failed", http.StatusInternalServerError)
 		return
 	}
@@ -165,7 +165,7 @@ func (m *Manager) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   m.cfg.OIDC.Session.CookieSecure,
-		SameSite: m.cookieSameSite(),
+		SameSite: http.SameSiteLaxMode,
 	})
 	http.Redirect(w, r, "/", http.StatusFound)
 }

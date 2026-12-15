@@ -124,7 +124,8 @@ test('session：真实签名会话过期后返回 401、清理用户缓存并允
   // Chromium removes a cookie when its transport expiry passes. Preserve the
   // original signed value so the real handler can observe its internal expiry.
   const session = (await context.cookies(expiryAppURL)).find((cookie) => cookie.name === cookieName)
-  expect(session).toBeDefined()
+  expect(session?.sameSite).toBe('Strict')
+  expect(new URL(oidcURL).hostname).not.toBe(new URL(expiryAppURL).hostname)
   await context.addCookies([{ ...session!, expires: Math.floor(Date.now() / 1000) + 3600 }])
 
   let expiredBody: unknown
@@ -145,4 +146,74 @@ test('session：真实签名会话过期后返回 401、清理用户缓存并允
   const current = await page.request.get(`${expiryAppURL}/api/me`)
   expect(await current.json()).toMatchObject({ username: 'shared-user', is_admin: false })
   expect(errors).toEqual([])
+})
+
+// Let the real server finish, then simulate losing the response at the browser.
+async function loseResponse(page: Page, path: string) {
+  await page.evaluate(target => {
+    const original = window.fetch
+    window.fetch = async (...args) => {
+      const response = await original(...args)
+      if (new URL(response.url).pathname === target && args[1]?.method === 'POST' && response.ok) {
+        window.fetch = original
+        await response.text()
+        throw new TypeError('connection lost after commit')
+      }
+      return response
+    }
+  }, path)
+}
+
+async function submitTwice(page: Page, path: string, submit: () => Promise<void>) {
+  await loseResponse(page, path)
+  const keys: string[] = []
+  for (const status of [200, 409]) {
+    const pending = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST')
+    await submit()
+    const result = await pending
+    if (status === 200) expect(result.ok(), await result.text()).toBeTruthy()
+    else expect(result.status(), await result.text()).toBe(status)
+    keys.push(result.request().headers()['idempotency-key'])
+  }
+  expect(keys[0]).toMatch(/^[0-9a-f]{32}$/)
+  expect(keys[1]).toBe(keys[0])
+  return keys[0]
+}
+
+for (const legacy of [false, true]) {
+  test(`${legacy ? 'legacy' : 'Vue'} 重启请求丢失响应后复用请求键`, async ({ page }) => {
+    await loginDeepLink(page, `/vms/${primaryID}`, 'owner-user')
+    await expect(page.getByRole('heading', { name: 'owner-workstation', exact: true })).toBeVisible()
+    if (legacy) await page.goto(appURL + '/legacy.html?path=/vms')
+    const reboot = legacy
+      ? page.locator(`button[data-id="${primaryID}"][data-power="reboot"]`).first()
+      : page.getByRole('button', { name: '重启 owner-workstation', exact: true })
+    const path = `/api/vms/${primaryID}/power`
+    const first = await submitTwice(page, path, () => reboot.click())
+    if (!legacy) {
+      const keys = new Set([first])
+      for (const label of ['关闭', '开启', '重启', '重启']) {
+        const pending = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST')
+        await page.getByRole('button', { name: `${label} owner-workstation`, exact: true }).click()
+        const response = await pending
+        expect(response.status()).toBe(200)
+        const key = response.request().headers()['idempotency-key']
+        expect(key).toBeTruthy()
+        expect(keys.has(key)).toBe(false)
+        keys.add(key)
+      }
+    }
+  })
+}
+
+test('Vue 创建丢失响应后只创建一台 VM', async ({ page }) => {
+  await loginDeepLink(page, '/vms', 'creator')
+  await page.getByRole('button', { name: '新建虚拟机', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建 VM', exact: true })
+  const next = dialog.getByRole('button', { name: '下一步', exact: true })
+  await next.click()
+  await dialog.getByLabel('名称', { exact: true }).fill('created-once')
+  await next.click()
+  await next.click()
+  await submitTwice(page, '/api/vms', () => dialog.getByRole('button', { name: '保存', exact: true }).click())
 })
