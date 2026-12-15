@@ -191,12 +191,6 @@ select:not(:disabled) {
   line-height: 1.2;
 }
 
-.page-description {
-  margin: 7px 0 0;
-  color: var(--muted-foreground);
-  font-size: 13px;
-}
-
 .eyebrow {
   color: var(--muted-foreground);
   font-size: 11px;

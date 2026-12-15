@@ -39,20 +39,19 @@ const sessionMessage = computed(() => {
         <div class="dot-grid pointer-events-none absolute inset-0 opacity-55 [mask-image:linear-gradient(to_bottom,black,transparent_78%)]" /><div class="pointer-events-none absolute -right-28 top-20 size-96 rounded-full bg-blue-500/[0.055] blur-3xl" />
         <div class="relative max-w-2xl">
           <div class="mb-5 lg:mb-8 inline-flex items-center gap-2 rounded-full border border-border bg-card/80 px-3 py-1 text-[10px] font-medium tracking-[0.08em] text-muted-foreground shadow-xs backdrop-blur"><span class="size-1.5 rounded-full bg-primary" />NETUNION · CNSS · NSCC</div>
-          <h1 class="max-w-xl text-[38px] font-semibold leading-[1.08] tracking-[-0.055em] text-foreground sm:text-[54px] xl:text-[62px]">云计算资源，<br /><span class="text-muted-foreground">一个控制台。</span></h1>
-          <p class="mt-4 lg:mt-7 max-w-md text-sm leading-7 text-muted-foreground sm:text-[15px]">创建虚拟机、配置网络访问规则，随时查看资源用量和任务进度。</p>
+          <h1 class="max-w-xl text-[38px] font-semibold leading-[1.08] tracking-[-0.055em] text-foreground sm:text-[54px] xl:text-[62px]">NetUnion Cloud</h1>
+          <p class="mt-4 lg:mt-7 max-w-md text-sm leading-7 text-muted-foreground sm:text-[15px]">虚拟机、网络与配额管理。</p>
           <div class="mt-10 hidden lg:flex flex-wrap gap-x-7 gap-y-3"><div v-for="organization in organizations" :key="organization.name" class="flex items-center gap-2.5"><component :is="organization.icon" class="size-4 text-muted-foreground" :stroke-width="1.6" /><div><div class="text-xs font-semibold tracking-[-0.01em]">{{ organization.name }}</div><div class="mt-0.5 hidden text-[10px] text-muted-foreground sm:block">{{ organization.caption }}</div></div></div></div>
         </div>
       </section>
 
       <section class="relative flex items-center justify-center bg-surface-subtle px-5 pb-10 pt-7 sm:px-10 lg:px-12 lg:pb-12 lg:pt-28">
         <div class="w-full max-w-[380px]">
-          <div class="mb-5 lg:mb-7"><div class="mb-4 hidden lg:flex size-10 items-center justify-center rounded-xl border border-border bg-card text-primary shadow-xs"><ShieldCheck class="size-5" :stroke-width="1.7" /></div><h2 class="text-[25px] font-semibold tracking-[-0.035em]">欢迎回来</h2><p class="mt-2 text-xs leading-5 text-muted-foreground">使用组织统一身份认证，进入你的云资源工作区。</p></div>
+          <div class="mb-5 lg:mb-7"><div class="mb-4 hidden lg:flex size-10 items-center justify-center rounded-xl border border-border bg-card text-primary shadow-xs"><ShieldCheck class="size-5" :stroke-width="1.7" /></div><h2 class="text-[25px] font-semibold tracking-[-0.035em]">登录</h2><p class="mt-2 text-xs leading-5 text-muted-foreground">使用组织账号登录。</p></div>
           <div class="panel p-5 shadow-sm sm:p-6">
-            <div class="space-y-3"><label class="text-xs font-medium text-foreground">身份提供方</label><div class="flex h-10 items-center justify-between rounded-md border border-border bg-surface-subtle px-3 text-xs text-muted-foreground"><span>NetUnion Unified Identity</span><span class="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[9px]">OIDC</span></div></div>
+            <div class="space-y-3"><label class="text-xs font-medium text-foreground">身份提供方</label><div class="flex h-10 items-center justify-between rounded-md border border-border bg-surface-subtle px-3 text-xs text-muted-foreground"><span>NetUnion 统一认证</span><span class="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[9px]">OIDC</span></div></div>
             <p v-if="sessionMessage" class="mt-4 rounded-md border border-warning/25 bg-warning-surface px-3 py-2 text-xs leading-5 text-warning" role="status">{{ sessionMessage }}</p>
             <Button as="a" href="/auth/login" size="lg" class="mt-5 w-full" @click="rememberRedirect">使用统一身份认证<ArrowRight /></Button>
-            <p class="mt-3 text-center text-xs leading-4 text-muted-foreground">认证完成后返回云控制台</p>
           </div>
         </div>
       </section>

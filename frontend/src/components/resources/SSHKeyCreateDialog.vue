@@ -96,7 +96,6 @@ function submit() {
   <ModalDialog
     v-model:open="open"
     title="新增 SSH Key"
-    description="保存公钥后，创建或编辑虚拟机时可以直接选择它。"
     :busy="busy"
   >
     <form id="ssh-key-form" class="space-y-4" @submit.prevent="submit">

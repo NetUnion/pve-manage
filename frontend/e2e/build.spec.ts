@@ -37,11 +37,18 @@ test('真实会话恢复、OIDC 深链接与登录页无原型入口', async ({ 
   state.authenticated = false
   await page.goto('/vms/1')
   await expect(page).toHaveURL(/\/login\?.*redirect=/)
-  await expect(page.getByRole('heading', { name: /云计算资源/ })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'NetUnion Cloud', exact: true })).toBeVisible()
+  const brandIcon = page.locator('img[src="/icon.png"]').first()
+  await expect(brandIcon).toBeVisible()
+  expect(await brandIcon.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(321)
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/icon.png')
   await expect(page.getByRole('link', { name: '使用统一身份认证' })).toHaveAttribute('href', '/auth/login')
   await expect(page.getByRole('link', { name: /浏览本地原型/ })).toHaveCount(0)
   await expect(page.getByText(/Mock environment|模拟资源库存/)).toHaveCount(0)
   await capture(page, '01-login-light-desktop')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await capture(page, '01-login-light-mobile-390')
+  await expectNoDocumentOverflow(page)
 
   state.authenticated = true
   await page.evaluate(() => window.sessionStorage.setItem('pve-manage-login-redirect', '/vms/1'))
@@ -140,6 +147,33 @@ test('VM 详情指标、剪贴板、任务队列、重试与 shared 凭据边界
   await expect(page.getByRole('heading', { name: 'shared', exact: true })).toBeVisible()
   await expect(page.getByText('owner-test-password', { exact: true })).toHaveCount(0)
   await expect(page.getByRole('link', { name: '打开 PVE Console' })).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('长 SSH 公钥在 390px 和桌面详情页均不突破边框', async ({ page }) => {
+  const errors = runtimeErrors(page)
+  const state = await setup(page)
+  const longPublicKey = `ssh-ed25519 ${'A'.repeat(600)}`
+  const primary = state.vms.find(vm => vm.id === 1)
+  if (!primary) throw new Error('missing primary VM fixture')
+  primary.sshkeys = [longPublicKey]
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/vms/1')
+  const keyBadge = page.getByText(longPublicKey, { exact: true })
+  await expect(keyBadge).toBeVisible()
+
+  for (const [width, screenshot] of [[390, 'vm-detail-long-ssh-mobile'], [1440, 'vm-detail-long-ssh-desktop']] as const) {
+    await page.setViewportSize({ width, height: 1000 })
+    const [keyBox, panelBox] = await Promise.all([
+      keyBadge.boundingBox(),
+      keyBadge.locator('xpath=ancestor::section[1]').boundingBox(),
+    ])
+    if (!keyBox || !panelBox) throw new Error('missing SSH key or panel bounds')
+    expect(keyBox.x).toBeGreaterThanOrEqual(panelBox.x)
+    expect(keyBox.x + keyBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width + 1)
+    await expectNoDocumentOverflow(page)
+    await capture(page, screenshot)
+  }
   expect(errors).toEqual([])
 })
 

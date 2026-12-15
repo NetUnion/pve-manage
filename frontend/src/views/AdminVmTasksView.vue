@@ -96,7 +96,6 @@ async function handleRetry(task: AdminVMTask) {
       :icon="Activity"
       eyebrow="管理员 · 任务队列"
       title="VM 任务"
-      description="跨用户查看 VM 任务队列并重试失败任务。存在等待中或执行中任务时每 5 秒自动刷新，页面置于后台时暂停轮询。"
       refresh-label="刷新 VM 任务列表"
       :refreshing="isFetching"
       badge="管理员视图"

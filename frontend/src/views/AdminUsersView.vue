@@ -57,7 +57,6 @@ function clearFilters() {
       :icon="Users"
       eyebrow="管理员 · 用户配额"
       title="用户与配额"
-      description="查看用户所属的组、资源用量和配额。"
       refresh-label="刷新用户列表"
       :refreshing="isFetching"
       badge="只读审计"

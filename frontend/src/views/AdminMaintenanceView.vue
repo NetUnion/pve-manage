@@ -86,7 +86,6 @@ function clearFilters() {
       :icon="Wrench"
       eyebrow="管理员 · 维护任务"
       title="维护任务"
-      description="只读查看全局维护任务的类型、状态、错误与时间，不展示可能包含敏感内容的原始任务参数。"
       refresh-label="刷新维护任务列表"
       :refreshing="isFetching"
       badge="只读审计"

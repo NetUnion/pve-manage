@@ -116,7 +116,6 @@ async function confirmDelete() {
           我的资源
         </div>
         <h1 class="page-title mt-1.5">SSH Keys</h1>
-        <p class="page-description">保存常用 SSH 公钥，创建虚拟机时直接选择。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button

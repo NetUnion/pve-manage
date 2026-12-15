@@ -398,7 +398,6 @@ app.innerHTML = `
           <div class="panel-head">
             <div>
               <h2>Security Groups</h2>
-              <p>管理你自己的安全组规则。</p>
             </div>
             <div class="panel-actions">
               <button id="refresh-security-btn" class="btn btn-ghost">刷新</button>
@@ -412,7 +411,6 @@ app.innerHTML = `
           <div class="panel-head">
             <div>
               <h2>SSH Keys</h2>
-              <p>保存常用 SSH 公钥，创建 VM 时直接选择。</p>
             </div>
             <div class="panel-actions">
               <button id="refresh-ssh-btn" class="btn btn-ghost">刷新</button>
@@ -426,7 +424,6 @@ app.innerHTML = `
           <div class="panel-head">
             <div>
               <h2>Templates</h2>
-              <p>Worker 上报的可用模板。</p>
             </div>
             <div class="panel-actions">
               <button id="refresh-templates-btn" class="btn btn-ghost">刷新</button>

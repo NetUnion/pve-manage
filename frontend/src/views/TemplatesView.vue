@@ -78,7 +78,6 @@ function clearFilters() {
           我的资源
         </div>
         <h1 class="page-title mt-1.5">虚拟机模板</h1>
-        <p class="page-description">按集群查找可用于创建虚拟机的系统模板。</p>
       </div>
       <Button
         variant="outline"

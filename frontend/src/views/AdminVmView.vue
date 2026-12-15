@@ -315,7 +315,6 @@ function submitQuota() {
           Admin · Resource inventory
         </div>
         <h1 class="page-title mt-1.5">虚拟机总览</h1>
-        <p class="page-description">查看各集群的资源用量、托管状态和同步进度。</p>
       </div>
       <div class="flex items-center gap-2 pb-0.5 text-[11px] text-muted-foreground">
         <Badge variant="outline" class="gap-1.5">

@@ -8,7 +8,6 @@ withDefaults(defineProps<{
   icon: Component
   eyebrow?: string
   title: string
-  description: string
   refreshLabel: string
   refreshing?: boolean
   badge?: string
@@ -29,7 +28,6 @@ const emit = defineEmits<{ refresh: [] }>()
         {{ eyebrow }}
       </div>
       <h1 class="page-title mt-1.5">{{ title }}</h1>
-      <p class="page-description">{{ description }}</p>
     </div>
     <div class="flex flex-wrap items-center gap-2 pb-0.5">
       <Badge variant="outline" class="gap-1.5">

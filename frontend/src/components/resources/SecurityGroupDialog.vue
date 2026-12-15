@@ -156,7 +156,6 @@ function submit() {
   <ModalDialog
     v-model:open="open"
     :title="dialogTitle"
-    description="安全组规则保存后会同步到引用它的虚拟机，同步状态可在虚拟机列表中查看。"
     wide
     :busy="busy"
   >

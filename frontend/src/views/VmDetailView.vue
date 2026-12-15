@@ -532,7 +532,7 @@ onBeforeUnmount(() => {
               </InfoRow>
               <InfoRow label="SSH 公钥">
                 <div v-if="vm.sshkeys.length" class="flex flex-wrap gap-1">
-                  <Badge v-for="key in vm.sshkeys" :key="key" variant="secondary" class="font-mono text-[10px]">{{ key }}</Badge>
+                  <Badge v-for="key in vm.sshkeys" :key="key" variant="secondary" class="max-w-full whitespace-normal break-all rounded-md font-mono text-[10px]">{{ key }}</Badge>
                 </div>
                 <span v-else class="text-muted-foreground">未绑定</span>
               </InfoRow>

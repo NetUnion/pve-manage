@@ -70,7 +70,6 @@ function clearFilters() {
       :icon="ShieldCheck"
       eyebrow="管理员 · 安全组审计"
       title="全部安全组"
-      description="只读审计全量安全组的所有者、默认出入站策略与规则明细，不提供编辑或删除操作。"
       refresh-label="刷新安全组列表"
       :refreshing="isFetching"
       badge="只读审计"

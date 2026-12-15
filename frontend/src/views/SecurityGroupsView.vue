@@ -157,7 +157,6 @@ async function confirmDelete() {
           我的资源
         </div>
         <h1 class="page-title mt-1.5">安全组</h1>
-        <p class="page-description">管理你自己的安全组规则，变更会同步到引用该安全组的虚拟机。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button

@@ -84,7 +84,6 @@ function onEditorSaved() {
       <div class="min-w-0">
         <div class="eyebrow">我的资源</div>
         <h1 class="page-title mt-1.5">虚拟机</h1>
-        <p class="page-description">查看实例运行状态、同步进度与资源用量。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button size="sm" aria-label="新建虚拟机" @click="openCreate">

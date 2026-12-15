@@ -80,7 +80,6 @@ onBeforeUnmount(() => {
       :icon="KeyRound"
       eyebrow="管理员 · SSH Key 审计"
       title="全部 SSH Keys"
-      description="只读审计全量 SSH Key 的所有者与缩略公钥；可复制完整公钥用于排障，不提供编辑或删除操作。"
       refresh-label="刷新 SSH Key 列表"
       :refreshing="isFetching"
       badge="只读审计"
