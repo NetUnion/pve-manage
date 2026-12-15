@@ -42,10 +42,14 @@ export async function beginVMIntent(path: string, method: string | undefined, bo
     if (digest) sessionStorage.setItem(slot, JSON.stringify(intent))
   } catch { /* Keep the in-memory fallback. */ }
 
-  // Called only after the response body has been consumed. Timeouts, lost
-  // responses and gateway errors leave the original key available for retry.
+  // Called only after the response body has been consumed. Clear the key only
+  // after a 2xx response. Timeouts, lost responses and every non-2xx response
+  // (including failed rollbacks and a 409 for a duplicate key) keep the key and
+  // fingerprint: a rolled-back failure can safely retry with the same key, and
+  // an already-committed 409 must keep reusing that key so a third retry does
+  // not generate a new key and duplicate the create or task submission.
   return (status: number) => {
-    if (status < 200 || status >= 500 || [401, 408, 429].includes(status)) return
+    if (status < 200 || status >= 300) return
     if (read(slot)?.key !== intent.key) return
     pending.delete(slot)
     try { sessionStorage.removeItem(slot) } catch { /* Storage disabled. */ }

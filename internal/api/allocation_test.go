@@ -56,6 +56,63 @@ func TestCompetingVMAddresses(t *testing.T) {
 	}
 }
 
+func TestGroupRuleUpdateAndVMSaveDoNotDeadlock(t *testing.T) {
+	f := allocationFixture(t)
+	id := insertQuotaConcurrencyVM(t, f, "carol-lock-order", "carol", 202, false)
+	if _, err := f.db.Exec(`UPDATE vms SET security_group_name='alloc-sg' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	gate, err := f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback()
+	if _, err := gate.Exec("SELECT id FROM security_groups WHERE name='alloc-sg' FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+
+	requests := []quotaConcurrencyRequest{
+		{method: http.MethodPatch, path: "/api/security-groups/alloc-sg", username: "carol", payload: map[string]any{"policy_in": "accept", "policy_out": "accept", "rules": []any{}}},
+		{method: http.MethodPatch, path: fmt.Sprintf("/api/vms/%d", id), username: "carol", payload: map[string]any{"security_group_name": "alloc-sg"}},
+	}
+	responses := make([]chan quotaConcurrencyResponse, len(requests))
+	for i, req := range requests {
+		responses[i] = make(chan quotaConcurrencyResponse, 1)
+		go func() { responses[i] <- runQuotaConcurrencyRequests(t, f, f.handler, []quotaConcurrencyRequest{req})[0] }()
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			var waiters int
+			if err := f.db.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND pid<>pg_backend_pid()`).Scan(&waiters); err != nil {
+				t.Fatal(err)
+			}
+			if waiters >= i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("lock waiters = %d, want at least %d", waiters, i+1)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := gate.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, response := range responses {
+		result := <-response
+		if result.code != http.StatusOK {
+			t.Fatalf("concurrent rule and VM update returned %d: %s", result.code, result.body)
+		}
+	}
+	var version int
+	if err := f.db.QueryRow(`SELECT version FROM vms WHERE id=$1`, id).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 3 {
+		t.Fatalf("VM version = %d, want both updates serialized", version)
+	}
+}
+
 func TestGroupDeletionAndBinding(t *testing.T) {
 	for _, operation := range []string{"adopt", "create", "edit"} {
 		for _, deleteFirst := range []bool{true, false} {

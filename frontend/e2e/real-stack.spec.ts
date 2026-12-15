@@ -164,10 +164,10 @@ async function loseResponse(page: Page, path: string) {
   }, path)
 }
 
-async function submitTwice(page: Page, path: string, submit: () => Promise<void>) {
+async function submitAcceptedRequestThreeTimes(page: Page, path: string, submit: () => Promise<void>) {
   await loseResponse(page, path)
   const keys: string[] = []
-  for (const status of [200, 409]) {
+  for (const status of [200, 409, 409]) {
     const pending = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST')
     await submit()
     const result = await pending
@@ -177,6 +177,7 @@ async function submitTwice(page: Page, path: string, submit: () => Promise<void>
   }
   expect(keys[0]).toMatch(/^[0-9a-f]{32}$/)
   expect(keys[1]).toBe(keys[0])
+  expect(keys[2]).toBe(keys[0])
   return keys[0]
 }
 
@@ -189,7 +190,7 @@ for (const legacy of [false, true]) {
       ? page.locator(`button[data-id="${primaryID}"][data-power="reboot"]`).first()
       : page.getByRole('button', { name: '重启 owner-workstation', exact: true })
     const path = `/api/vms/${primaryID}/power`
-    const first = await submitTwice(page, path, () => reboot.click())
+    const first = await submitAcceptedRequestThreeTimes(page, path, () => reboot.click())
     if (!legacy) {
       const keys = new Set([first])
       for (const label of ['关闭', '开启', '重启', '重启']) {
@@ -206,14 +207,30 @@ for (const legacy of [false, true]) {
   })
 }
 
-test('Vue 创建丢失响应后只创建一台 VM', async ({ page }) => {
+test('Vue 创建丢失响应后三次提交复用请求键且只创建一台 VM', async ({ page }) => {
   await loginDeepLink(page, '/vms', 'creator')
   await page.getByRole('button', { name: '新建虚拟机', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建 VM', exact: true })
   const next = dialog.getByRole('button', { name: '下一步', exact: true })
   await next.click()
-  await dialog.getByLabel('名称', { exact: true }).fill('created-once')
+  await dialog.getByLabel('名称', { exact: true }).fill('created-vue-once')
   await next.click()
   await next.click()
-  await submitTwice(page, '/api/vms', () => dialog.getByRole('button', { name: '保存', exact: true }).click())
+  await submitAcceptedRequestThreeTimes(page, '/api/vms', () => dialog.getByRole('button', { name: '保存', exact: true }).click())
+})
+
+test('legacy 创建丢失响应后三次提交复用请求键且只创建一台 VM', async ({ page }) => {
+  await loginDeepLink(page, '/vms', 'creator')
+  await page.goto(appURL + '/legacy.html?path=/vms')
+  await page.locator('#create-vm-btn').click()
+  const dialog = page.locator('#vm-dialog')
+  await expect(dialog).toBeVisible()
+  const next = dialog.locator('#vm-wizard-next')
+  await next.click()
+  await dialog.locator('#vm-name').fill('created-legacy-once')
+  await next.click()
+  await next.click()
+  const submit = dialog.locator('#vm-submit')
+  await expect(submit).toBeVisible()
+  await submitAcceptedRequestThreeTimes(page, '/api/vms', () => submit.click())
 })

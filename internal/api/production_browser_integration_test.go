@@ -322,7 +322,7 @@ func TestProductionBrowserIntegration(t *testing.T) {
 		t.Fatalf("production browser integration failed: %v", runErr)
 	}
 	var created, provision int
-	if err := database.QueryRow(`SELECT COUNT(DISTINCT v.id),count(t.id) FROM vms v LEFT JOIN vm_tasks t ON v.id=t.vm_id AND t.kind='provision' WHERE v.owner_username='creator'`).Scan(&created, &provision); err != nil || created != 1 || provision != 1 {
+	if err := database.QueryRow(`SELECT COUNT(DISTINCT v.id),count(t.id) FROM vms v LEFT JOIN vm_tasks t ON v.id=t.vm_id AND t.kind='provision' WHERE v.owner_username='creator'`).Scan(&created, &provision); err != nil || created != 2 || provision != 2 {
 		t.Fatalf("VMs=%d provision=%d err=%v", created, provision, err)
 	}
 }
@@ -378,10 +378,10 @@ user:
   admin_group: [integration-admins]
   limit:
     limited:
-      number: 1
-      cpu: 2
+      number: 3
+      cpu: 3
       memory: 4
-      storage: 40
+      storage: 60
       security_group: 5
       uestc: choose
 `

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"net/http"
 	"net/netip"
@@ -44,4 +45,34 @@ func (s *Server) lockVMGroup(w http.ResponseWriter, r *http.Request, tx *sql.Tx,
 		return false
 	}
 	return true
+}
+
+// VM mutations lock the VM before its group. Preserve that order when a rule
+// edit also mutates every referencing VM, and lock multiple VMs in ID order.
+// New bindings get the committed rules through their own queued apply task.
+func lockSecurityGroupVMsForUpdate(ctx context.Context, tx *sql.Tx, owner, name string) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM vms
+		WHERE COALESCE(NULLIF(config_json::jsonb->>'security_group_owner',''),owner_username) = $1
+		  AND security_group_name = $2
+		  AND deleted_at IS NULL
+		  AND managed = 1
+		  AND sync_state != 'deleting'
+		ORDER BY id
+		FOR UPDATE
+	`, owner, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

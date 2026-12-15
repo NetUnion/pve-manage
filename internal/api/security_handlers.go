@@ -185,6 +185,11 @@ func (s *Server) handlePatchSecurityGroup(w http.ResponseWriter, r *http.Request
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	lockedVMIDs, err := lockSecurityGroupVMsForUpdate(r.Context(), tx, current.Username, name)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `
 		UPDATE security_groups
 		SET rules_json = $1, policy_in = $2, policy_out = $3, updated_at = $4
@@ -199,20 +204,18 @@ func (s *Server) handlePatchSecurityGroup(w http.ResponseWriter, r *http.Request
 		s.jsonError(w, http.StatusNotFound, "security group not found")
 		return
 	}
-	if _, err := tx.ExecContext(r.Context(), `
-		UPDATE vms
-		SET sync_state = 'pending',
-		    sync_error = NULL,
-		    updated_at = $1,
-		    version = version + 1
-		WHERE COALESCE(NULLIF(config_json::jsonb->>'security_group_owner',''),owner_username) = $2
-		  AND security_group_name = $3
-		  AND deleted_at IS NULL
-		  AND managed = 1
-		  AND sync_state != 'deleting'
-	`, now, current.Username, name); err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
+	if len(lockedVMIDs) > 0 {
+		if _, err := tx.ExecContext(r.Context(), `
+			UPDATE vms
+			SET sync_state = 'pending',
+			    sync_error = NULL,
+			    updated_at = $1,
+			    version = version + 1
+			WHERE id = ANY($2::bigint[])
+		`, now, lockedVMIDs); err != nil {
+			s.jsonError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
