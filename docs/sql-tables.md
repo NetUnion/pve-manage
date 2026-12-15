@@ -16,6 +16,10 @@
 - `maintenance_tasks`
 - `vm_request_keys`
 
+## 活动 VM 地址
+
+v19 使用 `vm_ip_host(ip)` 解析主机地址，保留原字段中的前缀长度。部分唯一索引 `vms_active_cluster_host` 约束 `deleted_at IS NULL` 的同集群地址，包含未接管 VM。非地址值返回 NULL，不参与冲突判断。升级前参见[部署配置](deployment.md)。
+
 ## vm_request_keys
 
 v18 新增。以 `username` 和 `request_key` 为联合主键。`created_at` 使用 TIMESTAMPTZ，按时间建立索引。请求键与业务写入在同一事务中提交，24 小时后可复用。Worker 清理过期记录。

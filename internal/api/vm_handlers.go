@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -412,13 +411,6 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	}
 	template.RealStatus = rawJSONFromString(realRaw)
 
-	sg, err := s.loadSecurityGroupRow(r.Context(), current.Username, req.SecurityGroupName)
-	if err != nil {
-		s.jsonError(w, http.StatusBadRequest, "security group not found or not owned by user")
-		return
-	}
-	_ = sg
-
 	quota := s.effectiveQuota(current)
 	if quota.Number <= 0 || quota.CPU <= 0 || quota.Memory <= 0 || quota.Storage <= 0 || quota.SecurityGroup <= 0 {
 		s.jsonError(w, http.StatusForbidden, "user quota is not configured")
@@ -459,6 +451,9 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	ip, err := s.deriveIPv4(cluster, req.BridgeKey, vmid)
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.lockVMGroup(w, r, tx, current.Username, req.SecurityGroupName) || !s.reserveVMAddress(w, r, tx, req.ClusterKey, 0, &ip) {
 		return
 	}
 	targetNode, err := s.choosePlacementNode(r.Context(), tx, req.ClusterKey, cpuOpt, storageOpt, req.CPUCores, req.MemoryGB, template.RealStatus)
@@ -756,12 +751,8 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		if req.VMName == nil {
 			prefer["vmname"] = vm.VMName
 		}
-		if req.SecurityGroupName == nil {
-			if _, err := loadSecurityGroupRowFrom(r.Context(), tx, targetOwner, vm.SecurityGroupName); err != nil {
-				s.jsonError(w, http.StatusBadRequest, "current security group not found for new owner")
-				return
-			}
-		}
+		cfg["security_group_owner"] = targetOwner
+		prefer["security_group_owner"] = targetOwner
 		cfg["owner_username"] = vm.OwnerUsername
 		prefer["owner_username"] = vm.OwnerUsername
 		changed = true
@@ -840,10 +831,8 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusBadRequest, "invalid security_group_name")
 			return
 		}
-		if _, err := loadSecurityGroupRowFrom(r.Context(), tx, targetOwner, *req.SecurityGroupName); err != nil {
-			s.jsonError(w, http.StatusBadRequest, "security group not found or not owned by owner")
-			return
-		}
+		cfg["security_group_owner"] = targetOwner
+		prefer["security_group_owner"] = targetOwner
 		vm.SecurityGroupName = *req.SecurityGroupName
 		cfg["security_group_name"] = vm.SecurityGroupName
 		prefer["security_group_name"] = vm.SecurityGroupName
@@ -982,6 +971,9 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 	prefer["generation"] = intFromOrZero(prefer, "generation") + 1
 	cfgBytes, _ := json.Marshal(cfg)
 	preferBytes, _ := json.Marshal(prefer)
+	if (req.SecurityGroupName != nil || req.OwnerUsername != nil) && !s.lockVMGroup(w, r, tx, targetOwner, vm.SecurityGroupName) {
+		return
+	}
 	sharedJSON := mustJSON(vm.SharedUsernames)
 	sshKeysJSON := mustJSON(vm.SSHKeys)
 
@@ -1563,7 +1555,6 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	_ = current
 	id, err := parseIDParam(r, "id")
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, "invalid vm id")
@@ -1646,10 +1637,6 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "requested resources exceed selected cluster option limit")
 		return
 	}
-	if _, _, err := net.ParseCIDR(req.IP); err != nil {
-		s.jsonError(w, http.StatusBadRequest, "invalid cidr")
-		return
-	}
 	if req.Power == "" {
 		req.Power = "running"
 	}
@@ -1704,10 +1691,6 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "invalid security_group_owner")
 		return
 	}
-	if _, err := s.loadSecurityGroupRow(r.Context(), sgOwner, req.SecurityGroupName); err != nil {
-		s.jsonError(w, http.StatusBadRequest, "security group not found or not owned by owner")
-		return
-	}
 	var uestcRestricted bool
 	if req.UESTCRestricted != nil {
 		uestcRestricted = *req.UESTCRestricted
@@ -1722,6 +1705,9 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
 	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1746,6 +1732,9 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !s.lockVMGroup(w, r, tx, sgOwner, req.SecurityGroupName) || !s.reserveVMAddress(w, r, tx, vm.ClusterKey, id, &req.IP) {
+		return
+	}
 	cfgJSON, _ := json.Marshal(map[string]any{
 		"owner_username":       req.OwnerUsername,
 		"vmname":               req.VMName,

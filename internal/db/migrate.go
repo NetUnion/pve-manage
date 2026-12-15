@@ -318,6 +318,25 @@ ALTER TABLE vms
  );
  CREATE INDEX vm_request_keys_created_at ON vm_request_keys(created_at);`,
 	},
+	{
+		Version: 19, Name: "active_vm_address", SQL: `
+-- PVE discovery can return non-address values such as dhcp.
+CREATE FUNCTION vm_ip_host(value text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+BEGIN
+ RETURN host(btrim(value)::inet);
+EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
+END $$;
+DO $$
+BEGIN
+ IF EXISTS (SELECT FROM vms WHERE deleted_at IS NULL AND vm_ip_host(ip) IS NOT NULL
+            GROUP BY cluster_key, vm_ip_host(ip) HAVING count(*)>1) THEN
+  RAISE EXCEPTION 'duplicate active VM addresses; reconcile cluster IPs before migration v19';
+ END IF;
+END $$;
+CREATE UNIQUE INDEX vms_active_cluster_host ON vms(cluster_key,vm_ip_host(ip)) WHERE deleted_at IS NULL;
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

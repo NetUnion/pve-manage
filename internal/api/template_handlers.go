@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"strconv"
 
@@ -285,7 +284,6 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	_ = current
 	id, err := parseIDParam(r, "id")
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, "invalid vm id")
@@ -334,29 +332,15 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "cluster has no bridge")
 		return
 	}
-	if _, _, err := net.ParseCIDR(req.IP); err != nil {
-		s.jsonError(w, http.StatusBadRequest, "invalid cidr")
-		return
-	}
-	var conflict int
-	if err := s.db.QueryRowContext(r.Context(), `
-		SELECT COUNT(1)
-		FROM vms
-		WHERE cluster_key = $1 AND ip = $2 AND id != $3 AND deleted_at IS NULL
-	`, vm.ClusterKey, req.IP, vm.ID).Scan(&conflict); err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if conflict > 0 {
-		s.jsonError(w, http.StatusBadRequest, "ip already used")
-		return
-	}
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
 	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -377,6 +361,9 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 	now := timestamp()
 	cfg := map[string]any{}
 	_ = json.Unmarshal(vm.Config, &cfg)
+	if !s.reserveVMAddress(w, r, tx, vm.ClusterKey, id, &req.IP) {
+		return
+	}
 	cfg["ip"] = req.IP
 	cfg["gateway"] = bridge.IPv4.Gateway
 	cfgBytes, _ := json.Marshal(cfg)
@@ -395,6 +382,10 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 		SET ip = $1, config_json = $2, prefer_status_json = $3, sync_state = 'pending', sync_error = NULL, updated_at = $4, version = version + 1
 		WHERE id = $5
 	`, req.IP, string(cfgBytes), string(preferBytes), now, vm.ID); err != nil {
+		if isUniqueConstraintError(err) {
+			s.jsonError(w, 409, "ip already used")
+			return
+		}
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

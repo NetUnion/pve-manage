@@ -205,7 +205,7 @@ func (s *Server) handlePatchSecurityGroup(w http.ResponseWriter, r *http.Request
 		    sync_error = NULL,
 		    updated_at = $1,
 		    version = version + 1
-		WHERE owner_username = $2
+		WHERE COALESCE(NULLIF(config_json::jsonb->>'security_group_owner',''),owner_username) = $2
 		  AND security_group_name = $3
 		  AND deleted_at IS NULL
 		  AND managed = 1
@@ -228,11 +228,27 @@ func (s *Server) handleDeleteSecurityGroup(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	name := chi.URLParam(r, "name")
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, 500, "cannot begin group deletion")
+		return
+	}
+	defer tx.Rollback()
+	var id int64
+	err = tx.QueryRowContext(r.Context(), `SELECT id FROM security_groups WHERE owner_username=$1 AND name=$2 FOR UPDATE`, current.Username, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.jsonError(w, 404, "security group not found")
+		return
+	}
+	if err != nil {
+		s.jsonError(w, 500, "cannot lock security group")
+		return
+	}
 	var refCount int
-	if err := s.db.QueryRowContext(r.Context(), `
+	if err := tx.QueryRowContext(r.Context(), `
 		SELECT COUNT(1)
 		FROM vms
-		WHERE owner_username = $1 AND security_group_name = $2 AND deleted_at IS NULL
+		WHERE COALESCE(NULLIF(config_json::jsonb->>'security_group_owner',''),owner_username) = $1 AND security_group_name = $2 AND deleted_at IS NULL
 	`, current.Username, name).Scan(&refCount); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -241,7 +257,7 @@ func (s *Server) handleDeleteSecurityGroup(w http.ResponseWriter, r *http.Reques
 		s.jsonError(w, http.StatusBadRequest, "security group is still in use")
 		return
 	}
-	res, err := s.db.ExecContext(r.Context(), `
+	res, err := tx.ExecContext(r.Context(), `
 		DELETE FROM security_groups
 		WHERE owner_username = $1 AND name = $2
 	`, current.Username, name)
@@ -251,6 +267,10 @@ func (s *Server) handleDeleteSecurityGroup(w http.ResponseWriter, r *http.Reques
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
 		s.jsonError(w, http.StatusNotFound, "security group not found")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		s.jsonError(w, 500, "cannot commit group deletion")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

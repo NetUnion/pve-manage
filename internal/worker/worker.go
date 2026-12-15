@@ -1387,7 +1387,7 @@ func (w *Worker) resizeDisk(ctx context.Context, vm vmRow, prefer map[string]any
 }
 
 func (w *Worker) syncFirewall(ctx context.Context, vm vmRow, prefer map[string]any, bridge config.BridgeConfig, node string) error {
-	sg, err := w.loadSecurityGroupConfig(ctx, vm.OwnerUsername, vm.SecurityGroupName)
+	sg, err := w.loadSecurityGroupConfig(ctx, stringFromMap(parseJSONMap(vm.ConfigJSON), "security_group_owner", vm.OwnerUsername), vm.SecurityGroupName)
 	if err != nil {
 		return err
 	}
@@ -1908,7 +1908,7 @@ func (w *Worker) upsertUnmanagedVM(ctx context.Context, clusterKey string, resou
 		_, err = w.db.ExecContext(ctx, `
 			UPDATE vms
 			SET vmname = $1, ip = $2, node = $3, target_node = $4, config_json = $5, real_status_json = $6, sync_state = 'unmanaged', sync_error = NULL, updated_at = $7
-			WHERE id = $8
+			WHERE id = $8 AND managed=0 AND deleted_at IS NULL
 		`, name, stringFromMap(cfg, "ip", ""), resource.Node, resource.Node, string(cfgJSON), string(real), now, id)
 		return err
 	}

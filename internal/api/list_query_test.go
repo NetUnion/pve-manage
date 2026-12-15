@@ -51,7 +51,7 @@ func insertTestVM(t *testing.T, ctx context.Context, database *sql.DB, seed test
 			sshkeys_json, shared_usernames_json, security_group_name, uestc_restricted,
 			config_json, prefer_status_json, real_status_json, sync_state, version,
 			created_at, updated_at, deleted_at, managed, metrics_json
-		) VALUES ($1, $2, $3, $4, '10.0.0.1', 'node1', 'node1', $5, '["ssh-ed25519 KEY"]', $6, '', 0,
+		) VALUES ($1, $2, $3, $4, host(inet '10.0.0.0' + $3::integer::bigint), 'node1', 'node1', $5, '["ssh-ed25519 KEY"]', $6, '', 0,
 			'{"cpu":2}', '{}', '{}', 'ready', 3, $7, $7, $8, $9, $10)
 		RETURNING id
 	`,

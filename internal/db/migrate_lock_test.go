@@ -3,9 +3,10 @@ package db
 import (
 	"context"
 	"database/sql"
-	"net/url"
-	"os"
+	"strings"
 	"testing"
+
+	"github.com/NetUnion/pve-manage/internal/testutil/pgtest"
 )
 
 func TestMigrateConcurrentFreshDatabase(t *testing.T) {
@@ -15,6 +16,15 @@ func TestMigrateConcurrentFreshDatabase(t *testing.T) {
 
 func TestMigrateConcurrentUpgradeFromV15(t *testing.T) {
 	database := openMigrationTestDatabase(t)
+	migrateThrough(t, database, 15)
+	checkConcurrentMigration(t, database)
+	if _, err := database.Exec("SELECT metrics_samples,metrics_cpu,metrics_memory,metrics_disk_io,metrics_network,delete_started_at FROM vms LIMIT 0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func migrateThrough(t *testing.T, database *sql.DB, version int) {
+	t.Helper()
 	ctx := context.Background()
 	if err := initializeSchemaMigrations(ctx, database); err != nil {
 		t.Fatal(err)
@@ -25,17 +35,32 @@ func TestMigrateConcurrentUpgradeFromV15(t *testing.T) {
 	}
 	defer conn.Close()
 	for _, m := range migrations {
-		if m.Version > 15 {
+		if m.Version > version {
 			break
 		}
 		if err := applyMigration(ctx, conn, m); err != nil {
 			t.Fatal(err)
 		}
 	}
-	checkConcurrentMigration(t, database)
-	if _, err := database.Exec("SELECT metrics_samples,metrics_cpu,metrics_memory,metrics_disk_io,metrics_network,delete_started_at FROM vms LIMIT 0"); err != nil {
+}
+func TestDuplicateAddressesRollBackMigration(t *testing.T) {
+	database := openMigrationTestDatabase(t)
+	migrateThrough(t, database, 18)
+	if _, err := database.Exec(`INSERT INTO vms(owner_username,cluster_key,vmid,vmname,ip,password,sshkeys_json,shared_usernames_json,security_group_name,config_json,prefer_status_json,real_status_json,sync_state,created_at,updated_at)
+ SELECT 'alice','a',n,'vm','10.2.3.4/' || n,'','[]','[]','','{}','{}','{}','synced','now','now' FROM generate_series(23,24) n`); err != nil {
 		t.Fatal(err)
 	}
+	if err := Migrate(t.Context(), database); err == nil || !strings.Contains(err.Error(), "duplicate active VM addresses") {
+		t.Fatalf("expected preflight failure, got %v", err)
+	}
+	var intact bool
+	if err := database.QueryRow(`SELECT (SELECT max(version) FROM schema_migrations)=18 AND (SELECT count(*) FROM vms)=2 AND to_regprocedure('vm_ip_host(text)') IS NULL`).Scan(&intact); err != nil || !intact {
+		t.Fatal("v19 partial migration", err)
+	}
+	if _, err := database.Exec(`UPDATE vms SET ip='10.2.3.5/24' WHERE vmid=24`); err != nil {
+		t.Fatal(err)
+	}
+	checkConcurrentMigration(t, database)
 }
 
 func checkConcurrentMigration(t *testing.T, database *sql.DB) {
@@ -84,45 +109,5 @@ func checkConcurrentMigration(t *testing.T, database *sql.DB) {
 
 func openMigrationTestDatabase(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set, skipping isolated PostgreSQL migration test")
-	}
-	admin, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var databaseName string
-	if err := admin.QueryRow(`SELECT 'pve_manage_migration_' || replace(gen_random_uuid()::text, '-', '')`).Scan(&databaseName); err != nil {
-		_ = admin.Close()
-		t.Fatal(err)
-	}
-	quotedName := `"` + databaseName + `"`
-	if _, err := admin.Exec(`CREATE DATABASE ` + quotedName); err != nil {
-		_ = admin.Close()
-		t.Fatal(err)
-	}
-	testURL, err := url.Parse(dsn)
-	if err != nil {
-		_, _ = admin.Exec(`DROP DATABASE ` + quotedName + ` WITH (FORCE)`)
-		_ = admin.Close()
-		t.Fatal(err)
-	}
-	testURL.Path = "/" + databaseName
-	database, err := Open(testURL.String())
-	if err != nil {
-		_, _ = admin.Exec(`DROP DATABASE ` + quotedName + ` WITH (FORCE)`)
-		_ = admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = database.Close()
-		if _, err := admin.Exec(`DROP DATABASE ` + quotedName + ` WITH (FORCE)`); err != nil {
-			t.Errorf("drop test database: %v", err)
-		}
-		if err := admin.Close(); err != nil {
-			t.Errorf("close migration test admin database: %v", err)
-		}
-	})
-	return database
+	return pgtest.OpenIsolatedPostgreSQL(t, Open)
 }
