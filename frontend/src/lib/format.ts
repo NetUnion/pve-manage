@@ -1,4 +1,4 @@
-import type { VM } from './mock-data'
+import type { VM } from './types'
 
 export function formatPercent(value?: number | null, digits = 1): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—'

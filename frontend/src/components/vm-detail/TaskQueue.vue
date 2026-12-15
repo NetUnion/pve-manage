@@ -1,23 +1,32 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { AlertTriangle } from '@lucide/vue'
+import { AlertTriangle, RotateCw } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import StatePanel from '@/components/feedback/StatePanel.vue'
 import { formatDateTime } from '@/lib/format'
-import type { VMTask } from '@/lib/mock-data'
+import type { VMTask } from '@/lib/types'
 
-const props = defineProps<{ tasks: VMTask[] }>()
+const props = withDefaults(defineProps<{
+  tasks: VMTask[]
+  busy?: boolean
+  canRetry?: boolean
+  retryingTaskId?: number | null
+}>(), { busy: false, canRetry: true, retryingTaskId: null })
+
+const emit = defineEmits<{ retry: [task: VMTask] }>()
 
 type TaskBadgeVariant = 'success' | 'warning' | 'danger' | 'info' | 'secondary'
 
-const statusMeta: Record<VMTask['status'], { label: string; variant: TaskBadgeVariant; dotClass: string }> = {
+const statusMeta: Record<string, { label: string; variant: TaskBadgeVariant; dotClass: string }> = {
   pending: { label: '排队中', variant: 'warning', dotClass: 'bg-warning' },
   running: { label: '执行中', variant: 'info', dotClass: 'bg-info animate-pulse' },
   done: { label: '已完成', variant: 'success', dotClass: 'bg-success' },
   failed: { label: '失败', variant: 'danger', dotClass: 'bg-danger' },
+  canceled: { label: '已取消', variant: 'secondary', dotClass: 'bg-zinc-400' },
 }
 
-const kindLabels: Record<VMTask['kind'], string> = {
+const kindLabels: Record<string, string> = {
   provision: '初始化配置',
   apply: '应用变更',
   power: '电源操作',
@@ -34,7 +43,7 @@ const sortedTasks = computed(() =>
 )
 
 function statusOf(status: VMTask['status']) {
-  return statusMeta[status] ?? statusMeta.pending
+  return statusMeta[status] ?? { label: status || '未知', variant: 'secondary' as const, dotClass: 'bg-zinc-400' }
 }
 
 </script>
@@ -62,7 +71,7 @@ function statusOf(status: VMTask['status']) {
       <div class="min-w-0 rounded-lg border border-border bg-surface-subtle px-3.5 py-3 sm:px-4 sm:py-3.5">
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="text-[13px] font-medium text-foreground">{{ kindLabels[task.kind] }}</span>
+            <span class="text-[13px] font-medium text-foreground">{{ kindLabels[task.kind] ?? task.kind }}</span>
             <span class="font-mono text-[10px] text-muted-foreground">seq {{ task.seq }} · ID {{ task.id }}</span>
           </div>
           <div class="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -70,6 +79,17 @@ function statusOf(status: VMTask['status']) {
             <Badge :variant="statusOf(task.status).variant">
               <span :class="['size-1.5 rounded-full', statusOf(task.status).dotClass]" aria-hidden="true" />{{ statusOf(task.status).label }}
             </Badge>
+            <Button
+              v-if="canRetry && task.status === 'failed'"
+              variant="outline"
+              size="sm"
+              class="h-7 px-2 text-[11px]"
+              :disabled="busy"
+              :aria-label="`重试任务 #${task.id}`"
+              @click="emit('retry', task)"
+            >
+              <RotateCw :class="retryingTaskId === task.id ? 'animate-spin' : ''" />重试
+            </Button>
           </div>
         </div>
 

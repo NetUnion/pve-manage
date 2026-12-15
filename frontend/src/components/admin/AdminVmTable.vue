@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { RouterLink } from 'vue-router'
-import type { VM } from '@/lib/mock-data'
-import { clusterLabels, displayVmName, formatPercent, formatRate, powerFrom } from '@/lib/format'
+import type { VM } from '@/lib/types'
+import { clusterLabels, displayVmName, formatPercent, formatRate } from '@/lib/format'
 import StatusBadge from '@/components/status/StatusBadge.vue'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import VmLifecycleActions from '@/components/vm-actions/VmLifecycleActions.vue'
 import SortableHeader from './SortableHeader.vue'
-import type { AdminVmSortDir, AdminVmSortKey } from './types'
+import { adminVmPower, metricWindowLabel } from './types'
+import type { AdminVmMetricKey, AdminVmSortDir, AdminVmSortKey } from './types'
 
 const props = defineProps<{
   rows: VM[]
@@ -13,42 +15,53 @@ const props = defineProps<{
   sortDir: AdminVmSortDir
 }>()
 
-const emit = defineEmits<{ sort: [key: AdminVmSortKey] }>()
+const emit = defineEmits<{
+  sort: [key: AdminVmSortKey]
+  edit: [vm: VM]
+  adopt: [vm: VM]
+  adminIp: [vm: VM]
+  quota: [vm: VM]
+}>()
 
 function ariaSort(column: AdminVmSortKey): 'ascending' | 'descending' | 'none' {
   if (props.sortKey !== column) return 'none'
   return props.sortDir === 'asc' ? 'ascending' : 'descending'
 }
 
-function hasMetrics(vm: VM): boolean {
-  return vm.metrics != null
+function metricValue(vm: VM, key: AdminVmMetricKey): number | null {
+  const value = vm.metrics?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 function percentMetric(vm: VM, key: 'cpu' | 'memory'): string {
-  const value = vm.metrics?.[key]
-  return typeof value === 'number' ? formatPercent(value) : '—'
+  const value = metricValue(vm, key)
+  return value === null ? '—' : formatPercent(value)
 }
 
 function rateMetric(vm: VM, key: 'disk_io' | 'network'): string {
-  const value = vm.metrics?.[key]
-  return typeof value === 'number' ? formatRate(value) : '—'
+  const value = metricValue(vm, key)
+  return value === null ? '—' : formatRate(value)
 }
 
 function metricTitle(vm: VM): string {
-  if (!vm.metrics) return '暂无指标数据'
-  return `近 30 天窗口平均 · ${vm.metrics.samples.toLocaleString('zh-CN')} 个样本`
+  const metrics = vm.metrics
+  if (!metrics) return '暂无指标数据'
+  const samples = typeof metrics.samples === 'number' && Number.isFinite(metrics.samples)
+    ? `${metrics.samples.toLocaleString('zh-CN')} 个样本`
+    : '样本数缺失'
+  return `${metricWindowLabel(metrics.window_seconds)}窗口平均 · ${samples}`
 }
 </script>
 
 <template>
   <div
-    class="overflow-auto scrollbar-thin"
+    class="inventory overflow-auto scrollbar-thin"
     style="max-height: min(64vh, 560px)"
     role="region"
     aria-label="管理员虚拟机表格，可横向滚动"
     tabindex="0"
   >
-    <Table class="min-w-[1340px] text-xs">
+    <Table class="min-w-[1520px] text-xs">
       <TableHeader class="[&_th]:sticky [&_th]:top-0 [&_th]:z-20 [&_th]:h-8 [&_th]:bg-surface-subtle [&_th]:px-2.5 [&_th]:py-0 [&_th]:text-[11px] [&_th]:font-medium [&_th]:text-muted-foreground [&_th]:shadow-[inset_0_-1px_0_var(--border)]">
         <TableRow class="hover:bg-transparent">
           <TableHead :aria-sort="ariaSort('name')" class="w-[230px]">
@@ -91,6 +104,7 @@ function metricTitle(vm: VM): string {
           <TableHead :aria-sort="ariaSort('sync')" class="w-[90px]">
             <SortableHeader label="同步" column="sync" :active-key="sortKey" :dir="sortDir" @sort="emit('sort', $event)" />
           </TableHead>
+          <TableHead class="min-w-[222px]">操作</TableHead>
         </TableRow>
       </TableHeader>
 
@@ -136,7 +150,7 @@ function metricTitle(vm: VM): string {
           </TableCell>
 
           <TableCell class="px-2.5 py-2">
-            <StatusBadge :state="powerFrom(vm)" kind="power" />
+            <StatusBadge :state="adminVmPower(vm)" kind="power" />
           </TableCell>
 
           <TableCell class="px-2.5 py-2">
@@ -155,22 +169,22 @@ function metricTitle(vm: VM): string {
           </TableCell>
 
           <TableCell class="px-2.5 py-2 text-right" :title="metricTitle(vm)">
-            <span v-if="hasMetrics(vm)" class="font-medium text-foreground tabular-nums">{{ percentMetric(vm, 'cpu') }}</span>
+            <span v-if="metricValue(vm, 'cpu') !== null" class="font-medium text-foreground tabular-nums">{{ percentMetric(vm, 'cpu') }}</span>
             <span v-else class="text-muted-foreground">—</span>
           </TableCell>
 
           <TableCell class="px-2.5 py-2 text-right" :title="metricTitle(vm)">
-            <span v-if="hasMetrics(vm)" class="font-medium text-foreground tabular-nums">{{ percentMetric(vm, 'memory') }}</span>
+            <span v-if="metricValue(vm, 'memory') !== null" class="font-medium text-foreground tabular-nums">{{ percentMetric(vm, 'memory') }}</span>
             <span v-else class="text-muted-foreground">—</span>
           </TableCell>
 
           <TableCell class="px-2.5 py-2 text-right" :title="metricTitle(vm)">
-            <span v-if="hasMetrics(vm)" class="text-foreground/90 tabular-nums">{{ rateMetric(vm, 'disk_io') }}</span>
+            <span v-if="metricValue(vm, 'disk_io') !== null" class="text-foreground/90 tabular-nums">{{ rateMetric(vm, 'disk_io') }}</span>
             <span v-else class="text-muted-foreground">—</span>
           </TableCell>
 
           <TableCell class="px-2.5 py-2 text-right" :title="metricTitle(vm)">
-            <span v-if="hasMetrics(vm)" class="text-foreground/90 tabular-nums">{{ rateMetric(vm, 'network') }}</span>
+            <span v-if="metricValue(vm, 'network') !== null" class="text-foreground/90 tabular-nums">{{ rateMetric(vm, 'network') }}</span>
             <span v-else class="text-muted-foreground">—</span>
           </TableCell>
 
@@ -179,8 +193,40 @@ function metricTitle(vm: VM): string {
               <StatusBadge :state="vm.sync_state" kind="sync" />
             </span>
           </TableCell>
+
+          <TableCell class="px-2.5 py-2">
+            <VmLifecycleActions
+              :vm="vm"
+              admin-scope
+              @edit="emit('edit', $event)"
+              @adopt="emit('adopt', $event)"
+              @admin-ip="emit('adminIp', $event)"
+              @quota="emit('quota', $event)"
+            />
+          </TableCell>
         </TableRow>
       </TableBody>
     </Table>
   </div>
 </template>
+
+<style scoped>
+/* Keep the VM identity and controls visible when scrolling through metrics. */
+@media (min-width: 1024px) {
+  .inventory { scroll-padding-inline: 230px 222px; }
+  .inventory :deep(tr > :is(:first-child, :last-child)) {
+    position: sticky;
+    background-color: var(--card);
+    box-shadow: 0 0 0 1px var(--border), 0 0 12px rgb(0 0 0 / 7%);
+  }
+  .inventory :deep(tr > :first-child) { left: 0; }
+  .inventory :deep(tr > :last-child) { right: 0; }
+  .inventory :deep(thead tr > :is(:first-child, :last-child)) {
+    z-index: 21;
+    background-color: var(--surface-subtle);
+  }
+  .inventory :deep(tbody tr:hover > :is(:first-child, :last-child)) {
+    background-color: var(--surface-hover);
+  }
+}
+</style>

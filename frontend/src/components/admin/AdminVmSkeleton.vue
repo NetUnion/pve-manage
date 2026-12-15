@@ -24,19 +24,11 @@ const rows = Array.from({ length: 12 }, (_, index) => index)
         </div>
         <Skeleton class="h-6 w-40 rounded-md" />
       </div>
-      <div class="grid gap-2.5 lg:grid-cols-3">
-        <div v-for="n in 3" :key="`chart-${n}`" class="rounded-lg border border-border bg-surface-subtle/40 p-3">
-          <div class="flex items-start justify-between gap-3">
-            <div class="space-y-1.5">
-              <Skeleton class="h-3 w-20" />
-              <Skeleton class="h-5 w-16" />
-            </div>
-            <div class="space-y-1.5">
-              <Skeleton class="h-2.5 w-16" />
-              <Skeleton class="h-2.5 w-16" />
-            </div>
-          </div>
-          <Skeleton class="mt-3 h-28 w-full rounded-[3px]" />
+      <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        <div v-for="n in 4" :key="`metric-${n}`" class="rounded-lg border border-border bg-surface-subtle/40 p-3">
+          <Skeleton class="h-3 w-20" />
+          <Skeleton class="mt-2 h-5 w-16" />
+          <Skeleton class="mt-2 h-2.5 w-28 max-w-full" />
         </div>
       </div>
     </div>

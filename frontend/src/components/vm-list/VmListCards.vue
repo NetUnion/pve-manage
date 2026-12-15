@@ -2,12 +2,18 @@
 import { RouterLink } from 'vue-router'
 import { Badge } from '@/components/ui/badge'
 import StatusBadge from '@/components/status/StatusBadge.vue'
-import type { VM } from '@/lib/mock-data'
+import VmLifecycleActions from '@/components/vm-actions/VmLifecycleActions.vue'
+import type { VM } from '@/lib/types'
 import { displayVmName, powerFrom } from '@/lib/format'
 import { clusterName, isSharedVm, nodeName, shareDetail } from './filters'
 import VmMetricsCell from './VmMetricsCell.vue'
 
-defineProps<{ vms: VM[] }>()
+const props = withDefaults(defineProps<{
+  vms: VM[]
+  currentUsername?: string
+}>(), { currentUsername: '' })
+
+const emit = defineEmits<{ edit: [vm: VM] }>()
 </script>
 
 <template>
@@ -22,7 +28,7 @@ defineProps<{ vms: VM[] }>()
           {{ displayVmName(vm) }}
         </RouterLink>
         <Badge
-          v-if="isSharedVm(vm)"
+          v-if="isSharedVm(vm, props.currentUsername)"
           variant="outline"
           :title="shareDetail(vm)"
           class="mt-0.5 shrink-0 bg-surface-subtle px-1.5 py-0 text-[10px] font-medium leading-4 text-muted-foreground"
@@ -68,6 +74,10 @@ defineProps<{ vms: VM[] }>()
 
       <div class="mt-3.5 border-t border-border pt-3.5">
         <VmMetricsCell :vm="vm" />
+      </div>
+
+      <div class="mt-3.5 border-t border-border pt-3.5">
+        <VmLifecycleActions :vm="vm" @edit="emit('edit', $event)" />
       </div>
     </article>
   </div>

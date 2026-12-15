@@ -1,21 +1,22 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Skeleton } from '@/components/ui/skeleton'
-import type { VM } from '@/lib/mock-data'
+import type { VM } from '@/lib/types'
 import { powerFrom } from '@/lib/format'
 import { isSharedVm } from './filters'
 
 const props = withDefaults(defineProps<{
   vms: VM[]
   loading?: boolean
-}>(), { loading: false })
+  currentUsername?: string
+}>(), { loading: false, currentUsername: '' })
 
 const items = computed(() => {
   const total = props.vms.length
   const running = props.vms.filter((vm) => powerFrom(vm) === 'running').length
   const notRunning = total - running
   const pendingSync = props.vms.filter((vm) => vm.sync_state !== 'synced').length
-  const shared = props.vms.filter((vm) => isSharedVm(vm)).length
+  const shared = props.vms.filter((vm) => isSharedVm(vm, props.currentUsername)).length
   return [
     { key: 'total', label: '全部资源', value: total, hint: '当前账号可见', dot: 'bg-muted-foreground/50' },
     { key: 'running', label: '运行中', value: running, hint: `其余 ${notRunning} 台未运行`, dot: 'bg-success' },

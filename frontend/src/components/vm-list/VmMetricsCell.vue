@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { VM } from '@/lib/mock-data'
+import type { VM } from '@/lib/types'
 import { formatDateTime, formatPercent, formatRate } from '@/lib/format'
 
 const props = defineProps<{ vm: VM }>()

@@ -5,7 +5,7 @@ import StatePanel from '@/components/feedback/StatePanel.vue'
 import TrendChart from './TrendChart.vue'
 import { SERIES_COLORS, TREND_RANGES, trendRangeMeta, type ChartSeries, type TrendRange } from './trend'
 import { formatPercent, formatRate } from '@/lib/format'
-import type { VMMetricPoint } from '@/lib/mock-data'
+import type { VMMetricPoint } from '@/lib/types'
 
 const props = defineProps<{
   points: VMMetricPoint[]

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatDateTime, formatPercent, formatRate } from '@/lib/format'
-import type { VMMetricPoint } from '@/lib/mock-data'
+import type { VMMetricPoint } from '@/lib/types'
 import { nextTrendChartId, type ChartSeries } from './trend'
 
 const props = withDefaults(defineProps<{

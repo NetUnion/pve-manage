@@ -16,7 +16,7 @@
   --secondary: #f4f4f5;
   --secondary-foreground: #27272a;
   --muted: #f4f4f5;
-  --muted-foreground: #71717a;
+  --muted-foreground: #62626d;
   --accent: #eff6ff;
   --accent-foreground: #1d4ed8;
   --destructive: #dc2626;
@@ -142,13 +142,6 @@ body {
 }
 
 button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-
-button,
 a,
 input,
 select {
@@ -159,11 +152,6 @@ button:not(:disabled),
 a,
 select:not(:disabled) {
   cursor: pointer;
-}
-
-a {
-  color: inherit;
-  text-decoration: none;
 }
 
 ::selection {
@@ -196,7 +184,6 @@ a {
 }
 
 .page-title {
-  margin: 0;
   color: var(--foreground);
   font-size: clamp(22px, 2vw, 28px);
   font-weight: 620;
@@ -251,9 +238,14 @@ a {
   100% { transform: translateX(100%); }
 }
 
+@media (max-width: 1023px) {
+  html { scroll-padding-block: 72px calc(80px + env(safe-area-inset-bottom)); }
+  .page-container { padding: 26px 24px calc(88px + env(safe-area-inset-bottom)); }
+}
+
 @media (max-width: 767px) {
   .page-container {
-    padding: 23px 16px 88px;
+    padding: 23px 16px calc(88px + env(safe-area-inset-bottom));
   }
 
   .page-title {
@@ -268,4 +260,43 @@ a {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+@media (max-width: 899px) {
+  .stacked-table,
+  .stacked-table tbody,
+  .stacked-table tbody tr {
+    display: block;
+    min-width: 0;
+  }
+
+  .stacked-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+
+  .stacked-table tbody tr { padding-block: 10px; }
+  .stacked-table td {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr);
+    align-items: baseline;
+    gap: 12px;
+    max-width: none;
+    padding: 5px 16px;
+    overflow-wrap: anywhere;
+  }
+
+  .stacked-table td::before {
+    content: attr(data-label);
+    color: var(--muted-foreground);
+    font-size: 12px;
+  }
+
+  .stacked-table td > * { min-width: 0; }
+  .stacked-table td > .inline-flex { justify-self: start; }
+  .stacked-table td > :nth-child(n+2) { grid-column: 2; }
+  .stacked-table td > .truncate { white-space: normal; }
 }

@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { useQuery } from '@tanstack/vue-query'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { useMutation, useQuery } from '@tanstack/vue-query'
 import { ChevronDown, ChevronLeft, ChevronRight, FilterX, Search, Server, X } from '@lucide/vue'
 import AdminOverview from '@/components/admin/AdminOverview.vue'
 import AdminVmSkeleton from '@/components/admin/AdminVmSkeleton.vue'
@@ -12,25 +11,24 @@ import type {
   AdminVmSortKey,
   AdminVmSyncFilter,
 } from '@/components/admin/types'
-import { isAdminVmMetricKey } from '@/components/admin/types'
+import { adminVmPower, isAdminVmMetricKey } from '@/components/admin/types'
 import StatePanel from '@/components/feedback/StatePanel.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ModalDialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { clusterLabels, displayVmName, powerFrom } from '@/lib/format'
-import type { DemoScenario, SyncState, VM } from '@/lib/mock-data'
-import { listAdminVMs, parseDemoScenario } from '@/lib/mock-data'
+const VmEditorDialog = defineAsyncComponent(() => import('@/components/vm-actions/VmEditorDialog.vue'))
+import { pushToast, toastError } from '@/composables/useToast'
+import { listAdminVMs, patchAdminVMIP, setVMQuotaExempt } from '@/lib/api'
+import { clusterLabels, displayVmName } from '@/lib/format'
+import { invalidateVmQueries, queryKeys } from '@/lib/query-client'
+import type { SyncState, VM } from '@/lib/types'
 
-const route = useRoute()
-const router = useRouter()
-
-const scenario = computed<DemoScenario>(() => parseDemoScenario(route.query.scenario))
-
-const { data, isPending, isError, error } = useQuery({
-  queryKey: computed(() => ['admin-vms', scenario.value] as const),
-  queryFn: () => listAdminVMs(scenario.value),
-  retry: false,
-  refetchOnWindowFocus: false,
+const { data, isPending, isError, error, refetch } = useQuery({
+  queryKey: queryKeys.adminVms,
+  queryFn: listAdminVMs,
+  refetchInterval: 10_000,
+  refetchIntervalInBackground: false,
 })
 
 const items = computed<VM[]>(() => data.value?.items ?? [])
@@ -42,9 +40,7 @@ const errorMessage = computed(() => {
 })
 
 function retryLoad() {
-  const nextQuery = { ...route.query }
-  delete nextQuery.scenario
-  void router.replace({ query: nextQuery })
+  void refetch()
 }
 
 const managedOptions: { value: AdminVmManagedFilter; label: string }[] = [
@@ -59,6 +55,8 @@ const syncOptions: { value: AdminVmSyncFilter; label: string }[] = [
   { value: 'pending', label: '待同步' },
   { value: 'syncing', label: '同步中' },
   { value: 'failed', label: '同步失败' },
+  { value: 'deleting', label: '待删除' },
+  { value: 'unmanaged', label: '未托管' },
 ]
 
 type PageSize = 15 | 20
@@ -98,7 +96,19 @@ const filteredVms = computed(() => {
   })
 })
 
-const syncRankMap: Record<SyncState, number> = { synced: 0, pending: 1, syncing: 2, failed: 3 }
+const syncRankMap: Record<SyncState, number> = {
+  synced: 0,
+  pending: 1,
+  syncing: 2,
+  failed: 3,
+  deleting: 4,
+  unmanaged: 5,
+}
+
+function syncRank(state: string): number {
+  return state in syncRankMap ? syncRankMap[state as SyncState] : 6
+}
+
 const powerRankMap = { running: 0, paused: 1, stopped: 2, unknown: 3 } as const
 
 function compareVms(a: VM, b: VM, key: AdminVmSortKey, dir: AdminVmSortDir): number {
@@ -106,8 +116,10 @@ function compareVms(a: VM, b: VM, key: AdminVmSortKey, dir: AdminVmSortDir): num
   const tie = a.vmid - b.vmid || a.id - b.id
 
   if (isAdminVmMetricKey(key)) {
-    const av = a.metrics?.[key] ?? null
-    const bv = b.metrics?.[key] ?? null
+    const aRaw = a.metrics?.[key]
+    const bRaw = b.metrics?.[key]
+    const av = typeof aRaw === 'number' && Number.isFinite(aRaw) ? aRaw : null
+    const bv = typeof bRaw === 'number' && Number.isFinite(bRaw) ? bRaw : null
     if (av === null && bv === null) return tie
     if (av === null) return 1
     if (bv === null) return -1
@@ -133,7 +145,7 @@ function compareVms(a: VM, b: VM, key: AdminVmSortKey, dir: AdminVmSortDir): num
       result = a.vmid - b.vmid
       break
     case 'power':
-      result = powerRankMap[powerFrom(a)] - powerRankMap[powerFrom(b)]
+      result = powerRankMap[adminVmPower(a)] - powerRankMap[adminVmPower(b)]
       break
     case 'managed':
       result = Number(a.managed) - Number(b.managed)
@@ -142,7 +154,7 @@ function compareVms(a: VM, b: VM, key: AdminVmSortKey, dir: AdminVmSortDir): num
       result = Number(a.quota_exempt) - Number(b.quota_exempt)
       break
     case 'sync':
-      result = syncRankMap[a.sync_state] - syncRankMap[b.sync_state]
+      result = syncRank(a.sync_state) - syncRank(b.sync_state)
       break
   }
   return result * direction || tie
@@ -178,10 +190,6 @@ watch([search, managedFilter, syncFilter, pageSize, sortKey, sortDir], () => {
   currentPage.value = 1
 })
 
-watch(scenario, () => {
-  currentPage.value = 1
-})
-
 watch(pageCount, (total) => {
   if (currentPage.value > total) currentPage.value = total
 })
@@ -204,6 +212,98 @@ function toggleSort(key: AdminVmSortKey) {
 function goToPage(page: number) {
   currentPage.value = Math.min(Math.max(1, page), pageCount.value)
 }
+
+const editorOpen = ref(false)
+const editorMode = ref<'edit' | 'adopt'>('edit')
+const editorVm = ref<VM | null>(null)
+
+function openEdit(vm: VM) {
+  if (!vm.managed) return
+  editorMode.value = 'edit'
+  editorVm.value = vm
+  editorOpen.value = true
+}
+
+function openAdopt(vm: VM) {
+  if (vm.managed) return
+  editorMode.value = 'adopt'
+  editorVm.value = vm
+  editorOpen.value = true
+}
+
+function onEditorSaved() {
+  editorVm.value = null
+}
+
+const ipDialogOpen = ref(false)
+const ipTarget = ref<VM | null>(null)
+const ipValue = ref('')
+const ipError = ref('')
+
+const { mutate: submitIpMutation, isPending: ipPending } = useMutation({
+  mutationFn: (input: { id: number; ip: string }) => patchAdminVMIP(input.id, input.ip),
+  onSuccess: async (_result, input) => {
+    await invalidateVmQueries(input.id)
+    pushToast('IP 已更新', 'success')
+    ipDialogOpen.value = false
+    ipTarget.value = null
+  },
+  onError: (err) => {
+    toastError(err, '更新 IP 失败。')
+  },
+})
+
+watch(ipValue, () => {
+  if (ipError.value) ipError.value = ''
+})
+
+function openIpDialog(vm: VM) {
+  if (!vm.managed) return
+  ipTarget.value = vm
+  ipValue.value = vm.ip
+  ipError.value = ''
+  ipDialogOpen.value = true
+}
+
+function submitIp() {
+  if (ipPending.value || !ipTarget.value) return
+  const ip = ipValue.value.trim()
+  if (!ip) {
+    ipError.value = '请输入 IP 地址或 CIDR。'
+    return
+  }
+  ipError.value = ''
+  submitIpMutation({ id: ipTarget.value.id, ip })
+}
+
+const quotaDialogOpen = ref(false)
+const quotaTarget = ref<VM | null>(null)
+const quotaExemptInput = ref(false)
+
+const { mutate: submitQuotaMutation, isPending: quotaPending } = useMutation({
+  mutationFn: (input: { id: number; quotaExempt: boolean }) => setVMQuotaExempt(input.id, input.quotaExempt),
+  onSuccess: async (_result, input) => {
+    await invalidateVmQueries(input.id)
+    pushToast('超限状态已更新', 'success')
+    quotaDialogOpen.value = false
+    quotaTarget.value = null
+  },
+  onError: (err) => {
+    toastError(err, '更新超限状态失败。')
+  },
+})
+
+function openQuotaDialog(vm: VM) {
+  if (!vm.managed) return
+  quotaTarget.value = vm
+  quotaExemptInput.value = vm.quota_exempt
+  quotaDialogOpen.value = true
+}
+
+function submitQuota() {
+  if (quotaPending.value || !quotaTarget.value) return
+  submitQuotaMutation({ id: quotaTarget.value.id, quotaExempt: quotaExemptInput.value })
+}
 </script>
 
 <template>
@@ -215,20 +315,20 @@ function goToPage(page: number) {
           Admin · Resource inventory
         </div>
         <h1 class="page-title mt-1.5">虚拟机总览</h1>
-        <p class="page-description">跨集群查看全部虚拟机的资源水位、托管状态与同步情况。</p>
+        <p class="page-description">查看各集群的资源用量、托管状态和同步进度。</p>
       </div>
       <div class="flex items-center gap-2 pb-0.5 text-[11px] text-muted-foreground">
         <Badge variant="outline" class="gap-1.5">
           <span class="size-1.5 rounded-full bg-primary" aria-hidden="true" />
           管理员视图
         </Badge>
-        <span class="hidden sm:inline">本地模拟数据</span>
+        <span class="hidden sm:inline">{{ isError ? '刷新失败 · 展示最近成功数据' : '实时数据 · 每 10 秒刷新' }}</span>
       </div>
     </header>
 
     <AdminVmSkeleton v-if="isPending" />
 
-    <div v-else-if="isError" class="panel">
+    <div v-else-if="isError && items.length === 0" class="panel">
       <StatePanel
         type="error"
         title="无法加载虚拟机清单"
@@ -242,11 +342,14 @@ function goToPage(page: number) {
       <StatePanel
         type="empty"
         title="暂无虚拟机记录"
-        description="当前环境中还没有可显示的虚拟机。切换演示场景可查看默认数据或空状态。"
+        description="当前环境中还没有可显示的虚拟机。"
       />
     </div>
 
     <div v-else class="space-y-2.5">
+      <div v-if="isError" class="panel">
+        <StatePanel type="error" compact title="后台刷新失败" :description="errorMessage" @retry="retryLoad" />
+      </div>
       <AdminOverview :items="items" />
 
       <section class="panel overflow-hidden" aria-label="管理员虚拟机列表">
@@ -313,6 +416,10 @@ function goToPage(page: number) {
             :sort-key="sortKey"
             :sort-dir="sortDir"
             @sort="toggleSort"
+            @edit="openEdit"
+            @adopt="openAdopt"
+            @admin-ip="openIpDialog"
+            @quota="openQuotaDialog"
           />
 
           <div class="flex flex-col gap-2.5 border-t border-border px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
@@ -393,5 +500,68 @@ function goToPage(page: number) {
         </StatePanel>
       </section>
     </div>
+
+    <VmEditorDialog
+      v-if="editorOpen"
+      v-model:open="editorOpen"
+      :mode="editorMode"
+      :vm="editorVm ?? undefined"
+      admin-scope
+      @saved="onEditorSaved"
+    />
+
+    <ModalDialog
+      v-model:open="ipDialogOpen"
+      title="修改 IPv4"
+      :description="ipTarget ? `为 ${displayVmName(ipTarget)}（VMID ${ipTarget.vmid}）设置新的 IP/CIDR。` : undefined"
+      :busy="ipPending"
+    >
+      <form id="admin-ip-form" class="space-y-3" @submit.prevent="submitIp">
+        <label class="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          IP/CIDR
+          <Input
+            v-model="ipValue"
+            placeholder="10.10.80.11/18"
+            aria-label="IP/CIDR"
+            :disabled="ipPending"
+          />
+        </label>
+        <p v-if="ipError" class="text-[11px] text-danger" role="alert">{{ ipError }}</p>
+      </form>
+      <template #footer>
+        <Button variant="outline" size="sm" type="button" :disabled="ipPending" @click="ipDialogOpen = false">取消</Button>
+        <Button size="sm" type="submit" form="admin-ip-form" :disabled="ipPending">
+          {{ ipPending ? '保存中…' : '保存' }}
+        </Button>
+      </template>
+    </ModalDialog>
+
+    <ModalDialog
+      v-model:open="quotaDialogOpen"
+      title="设置超限"
+      :description="quotaTarget ? `目标 owner：${quotaTarget.owner_username} · ${displayVmName(quotaTarget)}（VMID ${quotaTarget.vmid}）` : undefined"
+      :busy="quotaPending"
+    >
+      <form id="admin-quota-form" class="space-y-3" @submit.prevent="submitQuota">
+        <label class="flex items-start gap-2 rounded-md border border-border bg-surface-subtle px-3 py-2.5 text-xs text-foreground">
+          <input
+            v-model="quotaExemptInput"
+            type="checkbox"
+            class="mt-0.5 size-3.5 accent-primary"
+            :disabled="quotaPending"
+          />
+          <span>
+            <span class="font-medium">超限，不计入 owner 配额</span>
+            <span class="mt-1 block text-[11px] leading-4 text-muted-foreground">开启后，该虚拟机可超出目标 owner 的配置配额，并且不计入其配额用量。</span>
+          </span>
+        </label>
+      </form>
+      <template #footer>
+        <Button variant="outline" size="sm" type="button" :disabled="quotaPending" @click="quotaDialogOpen = false">取消</Button>
+        <Button size="sm" type="submit" form="admin-quota-form" :disabled="quotaPending">
+          {{ quotaPending ? '保存中…' : '保存' }}
+        </Button>
+      </template>
+    </ModalDialog>
   </div>
 </template>

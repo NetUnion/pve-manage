@@ -99,6 +99,7 @@ type adoptVMRequest struct {
 	SecurityGroupOwner string   `json:"security_group_owner"`
 	SecurityGroupName  string   `json:"security_group_name"`
 	UESTCRestricted    *bool    `json:"uestc_restricted"`
+	QuotaExempt        bool     `json:"quota_exempt"`
 	Power              string   `json:"power"`
 }
 
@@ -661,6 +662,12 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.QuotaExempt != nil && !current.IsAdmin {
+		s.jsonError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	previousOwner := vm.OwnerUsername
+	wasQuotaExempt := vm.QuotaExempt
 	targetOwner := vm.OwnerUsername
 	if req.OwnerUsername != nil {
 		if !current.IsAdmin {
@@ -724,6 +731,12 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg["owner_username"] = vm.OwnerUsername
 		prefer["owner_username"] = vm.OwnerUsername
+		changed = true
+	}
+	if req.QuotaExempt != nil {
+		vm.QuotaExempt = *req.QuotaExempt
+		cfg["quota_exempt"] = vm.QuotaExempt
+		prefer["quota_exempt"] = vm.QuotaExempt
 		changed = true
 	}
 	if req.Password != nil {
@@ -920,7 +933,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !vm.QuotaExempt && (req.CPUCores != nil || req.MemoryGB != nil || req.DiskGB != nil || req.StorageKey != nil || req.OwnerUsername != nil) {
+	if !vm.QuotaExempt && (req.CPUCores != nil || req.MemoryGB != nil || req.DiskGB != nil || req.StorageKey != nil || req.OwnerUsername != nil || req.QuotaExempt != nil) {
 		finalCPUKey, _ := cfg["cpu_key"].(string)
 		finalCPUCores := intFromOrZero(cfg, "cpu_cores")
 		finalMemoryGB := intFromOrZero(cfg, "memory_gb")
@@ -958,7 +971,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if !vm.QuotaExempt && vm.OwnerUsername == quotaOwner {
+		if !wasQuotaExempt && previousOwner == quotaOwner {
 			count--
 			usedCPU -= intFromOrZero(oldCfg, "cpu_cores")
 			usedMemory -= intFromOrZero(oldCfg, "memory_gb")
@@ -1585,7 +1598,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "unknown bridge_key")
 		return
 	}
-	if req.CPUCores > cpuOpt.Limit || req.MemoryGB > cpuOpt.MemoryLimit || req.DiskGB > storageOpt.Limit {
+	if !req.QuotaExempt && (req.CPUCores > cpuOpt.Limit || req.MemoryGB > cpuOpt.MemoryLimit || req.DiskGB > storageOpt.Limit) {
 		s.jsonError(w, http.StatusBadRequest, "requested resources exceed selected cluster option limit")
 		return
 	}
@@ -1604,7 +1617,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 	usedCPU += req.CPUCores
 	usedMemory += req.MemoryGB
 	usedStorage += req.DiskGB
-	if count > quota.Number || usedCPU > quota.CPU || usedMemory > quota.Memory || usedStorage > quota.Storage {
+	if !req.QuotaExempt && (count > quota.Number || usedCPU > quota.CPU || usedMemory > quota.Memory || usedStorage > quota.Storage) {
 		s.jsonError(w, http.StatusBadRequest, "quota exceeded")
 		return
 	}
@@ -1692,7 +1705,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		"security_group_owner": sgOwner,
 		"security_group_name":  req.SecurityGroupName,
 		"uestc_restricted":     uestcRestricted,
-		"quota_exempt":         false,
+		"quota_exempt":         req.QuotaExempt,
 		"boot_order":           bootOrder,
 		"password_synced":      false,
 		"power":                req.Power,
@@ -1716,7 +1729,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		"security_group_owner": sgOwner,
 		"security_group_name":  req.SecurityGroupName,
 		"uestc_restricted":     uestcRestricted,
-		"quota_exempt":         false,
+		"quota_exempt":         req.QuotaExempt,
 		"boot_order":           bootOrder,
 		"password_synced":      false,
 	})
@@ -1744,7 +1757,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		    delete_execute_after = NULL, updated_at = $13, version = version + 1
 		WHERE id = $14
 	`, req.OwnerUsername, req.VMName, req.IP, password, mustJSON(sshKeys), mustJSON(sharedUsernames),
-		req.SecurityGroupName, boolToInt(uestcRestricted), 0, string(cfgJSON), string(preferJSON), string(realJSON), now, vm.ID); err != nil {
+		req.SecurityGroupName, boolToInt(uestcRestricted), boolToInt(req.QuotaExempt), string(cfgJSON), string(preferJSON), string(realJSON), now, vm.ID); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

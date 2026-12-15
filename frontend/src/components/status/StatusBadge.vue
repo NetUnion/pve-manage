@@ -18,6 +18,9 @@ const presentation = computed(() => {
     paused: { label: '已暂停', variant: 'warning', dot: 'bg-warning' },
     unknown: { label: '未知', variant: 'secondary', dot: 'bg-zinc-400' },
     done: { label: '已完成', variant: 'success', dot: 'bg-success' },
+    canceled: { label: '已取消', variant: 'secondary', dot: 'bg-zinc-400' },
+    deleting: { label: '待删除', variant: 'warning', dot: 'bg-warning' },
+    unmanaged: { label: '未托管', variant: 'secondary', dot: 'bg-zinc-400' },
   }
   return states[props.state] ?? { label: props.state, variant: 'secondary' as const, dot: 'bg-zinc-400' }
 })

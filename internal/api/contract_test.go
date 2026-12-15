@@ -408,6 +408,11 @@ func newContractFixture(t *testing.T) *contractFixture {
 
 func newContractHandler(t *testing.T, database *sql.DB) (http.Handler, error) {
 	t.Helper()
+	return newContractHandlerWithConfig(t, database, nil)
+}
+
+func newContractHandlerWithConfig(t *testing.T, database *sql.DB, customize func(*config.App)) (http.Handler, error) {
+	t.Helper()
 	var issuer string
 	oidcServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -453,6 +458,9 @@ func newContractHandler(t *testing.T, database *sql.DB) (http.Handler, error) {
 				"beta":  {Site: "https://pve.example.test/", Token: "cluster-token"},
 			},
 		},
+	}
+	if customize != nil {
+		customize(cfg)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	server, err := NewServer(t.Context(), logger, cfg, database)

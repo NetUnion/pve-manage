@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import {
@@ -8,11 +8,15 @@ import {
   Check,
   Copy,
   Cpu,
+  ExternalLink,
   Globe,
   HardDrive,
   ListChecks,
   MemoryStick,
   Network,
+  Pause,
+  Play,
+  RotateCw,
   Server,
   Users,
 } from '@lucide/vue'
@@ -25,26 +29,40 @@ import ResourceTrends from '@/components/vm-detail/ResourceTrends.vue'
 import TaskQueue from '@/components/vm-detail/TaskQueue.vue'
 import InfoRow from '@/components/vm-detail/InfoRow.vue'
 import VmDetailSkeleton from '@/components/vm-detail/VmDetailSkeleton.vue'
+import VmLifecycleActions from '@/components/vm-actions/VmLifecycleActions.vue'
+const VmEditorDialog = defineAsyncComponent(() => import('@/components/vm-actions/VmEditorDialog.vue'))
 import { SERIES_COLORS, trendRangeMeta, type TrendRange } from '@/components/vm-detail/trend'
-import { currentUser, getVM, parseDemoScenario, type DemoScenario, type VMMetricPoint } from '@/lib/mock-data'
+import { getVM, pauseVMTasks, resumeVMTasks, retryVMTask } from '@/lib/api'
+import { invalidateVmQueries, queryKeys } from '@/lib/query-client'
+import { useSession } from '@/composables/useSession'
+import { pushToast, toastError } from '@/composables/useToast'
 import { clusterLabels, displayVmName, formatDateTime, formatPercent, formatRate, powerFrom } from '@/lib/format'
+import type { VM, VMMetricPoint, VMTask } from '@/lib/types'
 
 const route = useRoute()
 const router = useRouter()
 
-const scenario = computed<DemoScenario>(() => parseDemoScenario(route.query.scenario))
 const vmId = computed(() => Number(route.params.id))
 const validId = computed(() => Number.isInteger(vmId.value) && vmId.value > 0)
 
-const { data, isPending, isError, error, refetch } = useQuery({
-  queryKey: computed(() => ['vm-detail', vmId.value, scenario.value] as const),
-  queryFn: () => getVM(vmId.value, scenario.value),
+const { data, isPending, isFetching, isError, error, refetch } = useQuery({
+  queryKey: computed(() => queryKeys.vm(vmId.value)),
+  queryFn: () => getVM(vmId.value),
   enabled: validId,
   retry: false,
+  refetchInterval: (query) => {
+    const detail = query.state.data as VM | undefined
+    const hasActive = detail?.tasks?.some((task) => task.status === 'pending' || task.status === 'running') === true
+    return hasActive ? 5_000 : false
+  },
+  refetchIntervalInBackground: false,
 })
 
 const vm = computed(() => data.value ?? null)
 const errorMessage = computed(() => error.value?.message || '暂时无法读取虚拟机详情，请稍后重试。')
+const { me } = useSession()
+const currentUsername = computed(() => me.value?.username ?? '')
+const canManageTasks = computed(() => me.value?.is_admin === true || (vm.value !== null && currentUsername.value === vm.value.owner_username))
 
 const displayName = computed(() => (vm.value ? displayVmName(vm.value) : ''))
 const nodeName = computed(() => vm.value?.node || vm.value?.target_node || '未分配')
@@ -59,6 +77,45 @@ const cpuKeyLabels: Record<string, string> = {
   epyc: 'AMD EPYC',
 }
 
+function configNumber(config: Record<string, unknown>, key: string): number | null {
+  const value = config[key]
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function configString(config: Record<string, unknown>, key: string): string | null {
+  const value = config[key]
+  return typeof value === 'string' && value ? value : null
+}
+
+const instanceConfig = computed(() => {
+  const config = (vm.value?.config ?? {}) as Record<string, unknown>
+  const cpuKey = configString(config, 'cpu_key') ?? ''
+  const cpuKeyLabel = cpuKey ? (cpuKeyLabels[cpuKey] ?? cpuKey) : ''
+  const cpuCores = configNumber(config, 'cpu_cores')
+  const memoryGb = configNumber(config, 'memory_gb')
+  const diskGb = configNumber(config, 'disk_gb') ?? configNumber(config, 'disk_gb_current')
+  const templateVmid = configNumber(config, 'template_vmid')
+  return {
+    cpuSummary: cpuCores !== null
+      ? (cpuKeyLabel ? `${cpuCores} 核 · ${cpuKeyLabel}` : `${cpuCores} 核`)
+      : (cpuKeyLabel || '—'),
+    memorySummary: memoryGb !== null ? `${memoryGb} GB` : '—',
+    diskSummary: diskGb !== null ? `${diskGb} GB` : '—',
+    storageKey: configString(config, 'storage_key') ?? '—',
+    os: configString(config, 'os') ?? '—',
+    templateVmid: templateVmid !== null ? String(templateVmid) : '—',
+    bootOrder: configString(config, 'boot_order') ?? configString(config, 'boot') ?? '—',
+    bridgeKey: configString(config, 'bridge_key') ?? '—',
+    gateway: configString(config, 'gateway') ?? '—',
+    memoryGb,
+  }
+})
+
 const range = ref<TrendRange>('6h')
 const rangeMeta = computed(() => trendRangeMeta(range.value))
 
@@ -72,7 +129,7 @@ const latestPoint = computed<VMMetricPoint | null>(() => {
   return points.length > 0 ? points[points.length - 1]! : null
 })
 
-const tasks = computed(() => vm.value?.tasks ?? [])
+const tasks = computed<VMTask[]>(() => vm.value?.tasks ?? [])
 const taskSummary = computed(() => {
   const count = tasks.value.length
   return count > 0 ? `共 ${count} 个任务 · 最近优先` : '生命周期任务记录'
@@ -116,8 +173,9 @@ const metricCards = computed(() => {
   const memory = percentParts(latest?.memory)
   const disk = rateParts(latest?.disk_io)
   const network = rateParts(latest?.network)
-  const memoryUsed = latest && Number.isFinite(latest.memory)
-    ? `${(latest.memory * model.config.memory_gb).toFixed(1)} GB / ${model.config.memory_gb} GB`
+  const memoryGb = instanceConfig.value.memoryGb
+  const memoryUsed = latest && Number.isFinite(latest.memory) && memoryGb !== null
+    ? `${(latest.memory * memoryGb).toFixed(1)} GB / ${memoryGb} GB`
     : null
 
   return [
@@ -164,18 +222,66 @@ const metricCards = computed(() => {
   ]
 })
 
-function retryFromError() {
-  if (!('scenario' in route.query)) {
-    void refetch()
-    return
+async function refresh() {
+  try {
+    await refetch()
+  } catch (refreshError) {
+    toastError(refreshError, '刷新虚拟机详情失败。')
   }
-  const nextQuery = { ...route.query }
-  delete nextQuery.scenario
-  void router.replace({ query: nextQuery })
 }
 
 function goBackToList() {
   void router.push('/vms')
+}
+
+const editorOpen = ref(false)
+const editorVm = ref<VM | null>(null)
+
+function openEditor(target: VM) {
+  editorVm.value = target
+  editorOpen.value = true
+}
+
+function onEditorSaved() {
+  editorOpen.value = false
+  editorVm.value = null
+}
+
+const taskBusy = ref<string | null>(null)
+const retryingTaskId = computed<number | null>(() => {
+  const key = taskBusy.value
+  if (!key || !key.startsWith('retry-')) return null
+  const id = Number(key.slice('retry-'.length))
+  return Number.isInteger(id) && id > 0 ? id : null
+})
+
+async function runTaskMutation(key: string, action: () => Promise<unknown>, successMessage: string) {
+  if (taskBusy.value) return
+  taskBusy.value = key
+  try {
+    await action()
+    await invalidateVmQueries(vmId.value).catch(() => undefined)
+    pushToast(successMessage, 'success')
+  } catch (mutationError) {
+    toastError(mutationError)
+  } finally {
+    taskBusy.value = null
+  }
+}
+
+function retryTask(task: VMTask) {
+  if (taskBusy.value) return
+  void runTaskMutation(`retry-${task.id}`, () => retryVMTask(vmId.value, task.id), '任务已重新入队。')
+}
+
+function toggleTaskQueue() {
+  const model = vm.value
+  if (!model || taskBusy.value) return
+  if (model.task_queue_paused) {
+    void runTaskMutation('resume', () => resumeVMTasks(vmId.value), '任务队列已恢复。')
+  } else {
+    void runTaskMutation('pause', () => pauseVMTasks(vmId.value), '任务队列已暂停。')
+  }
 }
 
 type CopyState = 'idle' | 'copied' | 'failed'
@@ -232,6 +338,8 @@ async function copyIp() {
 
 watch(vmId, () => {
   copyState.value = 'idle'
+  editorOpen.value = false
+  editorVm.value = null
   if (copyTimer) {
     clearTimeout(copyTimer)
     copyTimer = undefined
@@ -270,17 +378,29 @@ onBeforeUnmount(() => {
           title="无法加载虚拟机详情"
           :description="errorMessage"
           retry-label="重新加载"
-          @retry="retryFromError"
-        >
-          <p v-if="scenario === 'error'" class="mt-3 text-[11px] text-muted-foreground">重试将清除地址中的场景参数并重新加载默认数据。</p>
-        </StatePanel>
+          @retry="refresh"
+        />
       </div>
 
       <template v-else-if="vm">
         <header class="min-w-0 border-b border-border pb-6">
-          <div class="flex flex-wrap items-center gap-2">
-            <StatusBadge kind="power" :state="powerFrom(vm)" />
-            <StatusBadge kind="sync" :state="vm.sync_state" />
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <StatusBadge kind="power" :state="powerFrom(vm)" />
+              <StatusBadge kind="sync" :state="vm.sync_state" />
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="isFetching"
+                aria-label="刷新虚拟机详情"
+                @click="refresh"
+              >
+                <RotateCw :class="isFetching ? 'animate-spin' : ''" />刷新
+              </Button>
+              <VmLifecycleActions :vm="vm" :show-detail="false" @edit="openEditor" />
+            </div>
           </div>
           <h1 class="page-title mt-3 [overflow-wrap:anywhere]">{{ displayName }}</h1>
           <div class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
@@ -310,7 +430,7 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <section aria-label="最新资源指标" class="grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <section aria-label="最新资源指标" class="grid min-w-0 gap-3 min-[380px]:grid-cols-2 xl:grid-cols-4">
           <MetricCard
             v-for="card in metricCards"
             :key="card.key"
@@ -335,13 +455,13 @@ onBeforeUnmount(() => {
               <h2 class="text-[13px] font-semibold tracking-[-0.01em] text-foreground">实例配置</h2>
             </div>
             <dl class="m-0">
-              <InfoRow label="vCPU">{{ vm.config.cpu_cores }} 核 · {{ cpuKeyLabels[vm.config.cpu_key] ?? vm.config.cpu_key }}</InfoRow>
-              <InfoRow label="内存">{{ vm.config.memory_gb }} GB</InfoRow>
-              <InfoRow label="系统盘">{{ vm.config.disk_gb }} GB</InfoRow>
-              <InfoRow label="存储池" mono>{{ vm.config.storage_key }}</InfoRow>
-              <InfoRow label="操作系统">{{ vm.config.os }}</InfoRow>
-              <InfoRow label="模板 VMID" mono>{{ vm.config.template_vmid }}</InfoRow>
-              <InfoRow label="启动顺序" mono>{{ vm.config.boot_order }}</InfoRow>
+              <InfoRow label="vCPU">{{ instanceConfig.cpuSummary }}</InfoRow>
+              <InfoRow label="内存">{{ instanceConfig.memorySummary }}</InfoRow>
+              <InfoRow label="系统盘">{{ instanceConfig.diskSummary }}</InfoRow>
+              <InfoRow label="存储池" mono>{{ instanceConfig.storageKey }}</InfoRow>
+              <InfoRow label="操作系统">{{ instanceConfig.os }}</InfoRow>
+              <InfoRow label="模板 VMID" mono>{{ instanceConfig.templateVmid }}</InfoRow>
+              <InfoRow label="启动顺序" mono>{{ instanceConfig.bootOrder }}</InfoRow>
             </dl>
           </section>
 
@@ -367,8 +487,8 @@ onBeforeUnmount(() => {
                   </Button>
                 </div>
               </InfoRow>
-              <InfoRow label="网络桥接" mono>{{ vm.config.bridge_key }}</InfoRow>
-              <InfoRow label="网关" mono>{{ vm.config.gateway }}</InfoRow>
+              <InfoRow label="网络桥接" mono>{{ instanceConfig.bridgeKey }}</InfoRow>
+              <InfoRow label="网关" mono>{{ instanceConfig.gateway }}</InfoRow>
               <InfoRow label="安全组">{{ vm.security_group_name }}</InfoRow>
               <InfoRow label="网络限制">
                 <span v-if="vm.uestc_restricted" class="inline-flex items-center gap-1.5 text-warning">
@@ -389,7 +509,20 @@ onBeforeUnmount(() => {
             </div>
             <dl class="m-0">
               <InfoRow label="所有者">
-                {{ vm.owner_username }}<span v-if="vm.owner_username === currentUser.username" class="ml-1.5 text-[11px] text-muted-foreground">（当前账号）</span>
+                {{ vm.owner_username }}<span v-if="currentUsername && vm.owner_username === currentUsername" class="ml-1.5 text-[11px] text-muted-foreground">（当前账号）</span>
+              </InfoRow>
+              <InfoRow v-if="vm.password" label="登录密码">
+                <code class="font-mono text-[12px] text-foreground [overflow-wrap:anywhere]">{{ vm.password }}</code>
+              </InfoRow>
+              <InfoRow v-if="vm.console_url" label="Console">
+                <a
+                  :href="vm.console_url"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  class="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
+                >
+                  打开 PVE Console<ExternalLink class="size-3" aria-hidden="true" />
+                </a>
               </InfoRow>
               <InfoRow label="共享用户">
                 <div v-if="vm.shared_usernames.length" class="flex flex-wrap gap-1">
@@ -430,14 +563,44 @@ onBeforeUnmount(() => {
                 <p class="mt-0.5 text-[11px] text-muted-foreground">{{ taskSummary }}</p>
               </div>
             </div>
-            <Badge v-if="vm.task_queue_paused" variant="warning">
-              <span class="size-1.5 rounded-full bg-warning" aria-hidden="true" />任务队列已暂停
-            </Badge>
+            <div class="flex flex-wrap items-center gap-2">
+              <Badge v-if="vm.task_queue_paused" variant="warning">
+                <span class="size-1.5 rounded-full bg-warning" aria-hidden="true" />任务队列已暂停
+              </Badge>
+              <Button
+                v-if="canManageTasks"
+                variant="outline"
+                size="sm"
+                class="h-7 px-2 text-[11px]"
+                :disabled="taskBusy !== null"
+                :aria-label="vm.task_queue_paused ? '恢复任务队列' : '暂停任务队列'"
+                @click="toggleTaskQueue"
+              >
+                <RotateCw v-if="taskBusy === 'pause' || taskBusy === 'resume'" class="animate-spin" />
+                <Play v-else-if="vm.task_queue_paused" />
+                <Pause v-else />
+                {{ vm.task_queue_paused ? '恢复任务队列' : '暂停任务队列' }}
+              </Button>
+            </div>
           </div>
           <div class="p-4 sm:p-5">
-            <TaskQueue :tasks="tasks" />
+            <TaskQueue
+              :tasks="tasks"
+              :busy="taskBusy !== null"
+              :can-retry="canManageTasks"
+              :retrying-task-id="retryingTaskId"
+              @retry="retryTask"
+            />
           </div>
         </section>
+
+        <VmEditorDialog
+          v-if="editorOpen"
+          v-model:open="editorOpen"
+          mode="edit"
+          :vm="editorVm ?? vm"
+          @saved="onEditorSaved"
+        />
       </template>
     </div>
   </div>

@@ -1,4 +1,4 @@
-import { currentUser, type PowerState, type SyncState, type VM } from '@/lib/mock-data'
+import type { PowerState, SyncState, VM } from '@/lib/types'
 import { clusterLabels, displayVmName, powerFrom } from '@/lib/format'
 
 export type PowerFilter = 'all' | PowerState
@@ -50,8 +50,8 @@ export function nodeName(vm: Pick<VM, 'node' | 'target_node'>): string {
   return vm.node ?? vm.target_node ?? '—'
 }
 
-export function isSharedVm(vm: Pick<VM, 'owner_username' | 'shared_usernames'>): boolean {
-  return vm.owner_username !== currentUser.username || vm.shared_usernames.length > 0
+export function isSharedVm(vm: Pick<VM, 'owner_username' | 'shared_usernames'>, currentUsername = ''): boolean {
+  return (Boolean(currentUsername) && vm.owner_username !== currentUsername) || vm.shared_usernames.length > 0
 }
 
 export function shareDetail(vm: Pick<VM, 'owner_username' | 'shared_usernames'>): string {

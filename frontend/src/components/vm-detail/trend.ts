@@ -1,4 +1,4 @@
-import type { VMMetricPoint } from '@/lib/mock-data'
+import type { VMMetricPoint } from '@/lib/types'
 
 export type TrendRange = '1h' | '6h' | '24h'
 
