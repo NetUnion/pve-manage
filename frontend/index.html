@@ -1,10 +1,20 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>NetUnion & CNSS & NSCC Cloud</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#fafafa" />
+    <meta name="description" content="NetUnion、CNSS 与 NSCC 统一云资源控制台原型" />
+    <title>Cloud Console · NetUnion / CNSS / NSCC</title>
     <link rel="icon" href="/cloud.png" type="image/png" />
+    <script>
+      try {
+        const saved = localStorage.getItem('pve-manage-theme')
+        if (saved === 'dark' || (!saved && matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.classList.add('dark')
+        }
+      } catch (_) {}
+    </script>
   </head>
   <body>
     <div id="app"></div>
