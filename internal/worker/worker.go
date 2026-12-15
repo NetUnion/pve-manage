@@ -382,6 +382,9 @@ func (w *Worker) pendingMaintenanceTasks(ctx context.Context) ([]maintenanceTask
 func (w *Worker) runMaintenanceTask(ctx context.Context, task maintenanceTaskRow) error {
 	switch task.Kind {
 	case "inventory_scan":
+		if _, err := w.control().ExecContext(ctx, `DELETE FROM vm_request_keys WHERE created_at < now()-interval '24 hours'`); err != nil {
+			return err
+		}
 		return w.scanPVE(ctx)
 	default:
 		return fmt.Errorf("unknown maintenance task kind %q", task.Kind)
@@ -918,21 +921,18 @@ func (w *Worker) syncPresent(ctx context.Context, vm vmRow, prefer map[string]an
 	if err := w.configureVM(ctx, vm, prefer, cluster, node); err != nil {
 		return err
 	}
-	if err = w.applyPower(ctx, vm, node, stringFrom(prefer, "power", "running")); err != nil {
+	// Older records can contain a completed reboot command in desired state.
+	desiredPower := stringFrom(prefer, "power", "running")
+	if desiredPower == "reboot" {
+		desiredPower = "running"
+	}
+	if err = w.applyPower(ctx, vm, node, desiredPower); err != nil {
 		return err
 	}
 	status, _ := w.pve.VMStatus(ctx, vm.ClusterKey, node, vm.VMID)
 	power, _ := status["status"].(string)
-	switch stringFrom(prefer, "power", "running") {
-	case "reboot":
-		power = "running"
-	case "running", "stopped":
-		if power == "" {
-			power = stringFrom(prefer, "power", "unknown")
-		}
-	}
 	if power == "" {
-		power = stringFrom(prefer, "power", "unknown")
+		power = desiredPower
 	}
 	err = w.markSynced(ctx, vm, map[string]any{
 		"intent":         "present",

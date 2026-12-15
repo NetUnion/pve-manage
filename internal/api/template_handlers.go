@@ -276,7 +276,7 @@ type adminPatchVMRequest struct {
 }
 
 type adminQuotaExemptPatchRequest struct {
-	QuotaExempt bool `json:"quota_exempt"`
+	QuotaExempt *bool `json:"quota_exempt"`
 }
 
 func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +351,29 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "ip already used")
 		return
 	}
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.jsonError(w, http.StatusNotFound, "vm not found")
+			return
+		}
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !vm.Managed {
+		s.jsonError(w, http.StatusBadRequest, "unmanaged vm ip cannot be modified")
+		return
+	}
+	if vm.SyncState == "deleting" || vm.DeleteRequestedAt != nil {
+		s.jsonError(w, http.StatusBadRequest, "vm is pending deletion")
+		return
+	}
 	now := timestamp()
 	cfg := map[string]any{}
 	_ = json.Unmarshal(vm.Config, &cfg)
@@ -367,12 +390,6 @@ func (s *Server) handleAdminPatchVM(w http.ResponseWriter, r *http.Request) {
 	if currentPower == "" {
 		currentPower = "unknown"
 	}
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET ip = $1, config_json = $2, prefer_status_json = $3, sync_state = 'pending', sync_error = NULL, updated_at = $4, version = version + 1
@@ -408,7 +425,23 @@ func (s *Server) handleAdminSetQuotaExempt(w http.ResponseWriter, r *http.Reques
 		s.jsonError(w, http.StatusBadRequest, "invalid vm id")
 		return
 	}
-	vm, err := s.loadVMRow(r.Context(), id)
+	var req adminQuotaExemptPatchRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		s.jsonError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.QuotaExempt == nil {
+		s.jsonError(w, http.StatusBadRequest, "quota_exempt is required")
+		return
+	}
+	exempt := *req.QuotaExempt
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	vm, err := loadVMRowForUpdate(r.Context(), tx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.jsonError(w, http.StatusNotFound, "vm not found")
@@ -421,42 +454,43 @@ func (s *Server) handleAdminSetQuotaExempt(w http.ResponseWriter, r *http.Reques
 		s.jsonError(w, http.StatusBadRequest, "vm is pending deletion")
 		return
 	}
-	var req adminQuotaExemptPatchRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		s.jsonError(w, http.StatusBadRequest, "invalid json")
+	if vm.QuotaExempt == exempt {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota_exempt": vm.QuotaExempt})
 		return
 	}
 	cfg := map[string]any{}
 	_ = json.Unmarshal(vm.Config, &cfg)
+	if vm.Managed && !exempt {
+		if err := s.checkOwnerVMQuotaTx(r.Context(), tx, vm.OwnerUsername, intFromOrZero(cfg, "cpu_cores"), intFromOrZero(cfg, "memory_gb"), intFromOrZero(cfg, "disk_gb"), vm); err != nil {
+			s.writeOwnerVMQuotaError(w, err)
+			return
+		}
+
+		cluster, err := s.getClusterConfig(vm.ClusterKey)
+		if err != nil || !validResourceLimits(cluster, stringFromMap(cfg, "cpu_key"), stringFromMap(cfg, "storage_key"), intFromOrZero(cfg, "cpu_cores"), intFromOrZero(cfg, "memory_gb"), intFromOrZero(cfg, "disk_gb")) {
+			s.jsonError(w, 400, "invalid or excessive cluster resources")
+			return
+		}
+	}
 	prefer := map[string]any{}
 	_ = json.Unmarshal(vm.PreferStatus, &prefer)
-	if vm.QuotaExempt == req.QuotaExempt {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota_exempt": vm.QuotaExempt})
-		return
-	}
-	cfg["quota_exempt"] = req.QuotaExempt
-	prefer["quota_exempt"] = req.QuotaExempt
+	cfg["quota_exempt"] = exempt
+	prefer["quota_exempt"] = exempt
 	prefer["generation"] = intFromOrZero(prefer, "generation") + 1
 	cfgBytes, _ := json.Marshal(cfg)
 	preferBytes, _ := json.Marshal(prefer)
 	now := timestamp()
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET quota_exempt = $1, config_json = $2, prefer_status_json = $3, sync_state = CASE WHEN managed = 1 THEN 'pending' ELSE sync_state END,
 		    sync_error = NULL, updated_at = $4, version = version + 1
 		WHERE id = $5
-	`, boolToInt(req.QuotaExempt), string(cfgBytes), string(preferBytes), now, vm.ID); err != nil {
+	`, boolToInt(exempt), string(cfgBytes), string(preferBytes), now, vm.ID); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if vm.Managed {
-		if err := queueVMTaskTx(r.Context(), tx, vm.ID, "apply", map[string]any{"vm_id": vm.ID, "quota_exempt": req.QuotaExempt}); err != nil {
+		if err := queueVMTaskTx(r.Context(), tx, vm.ID, "apply", map[string]any{"vm_id": vm.ID, "quota_exempt": exempt}); err != nil {
 			s.jsonError(w, http.StatusInternalServerError, err.Error())
 			return
 		}

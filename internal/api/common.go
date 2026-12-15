@@ -406,6 +406,9 @@ func (s *Server) loadVMTask(ctx context.Context, vmID, taskID int64) (*vmTaskSum
 }
 
 func queueVMTaskTx(ctx context.Context, tx *sql.Tx, vmID int64, kind string, payload any) error {
+	if err := lockVMForTask(ctx, tx, vmID); err != nil {
+		return err
+	}
 	var nextSeq int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(MAX(seq), 0) + 1
@@ -423,6 +426,11 @@ func queueVMTaskTx(ctx context.Context, tx *sql.Tx, vmID int64, kind string, pay
 	return err
 }
 
+func lockVMForTask(ctx context.Context, q vmRowQuerier, vmID int64) error {
+	var lockedID int64
+	return q.QueryRowContext(ctx, `SELECT id FROM vms WHERE id = $1 FOR UPDATE`, vmID).Scan(&lockedID)
+}
+
 func cancelVMTasksTx(ctx context.Context, tx *sql.Tx, vmID int64) error {
 	now := timestamp()
 	_, err := tx.ExecContext(ctx, `
@@ -431,24 +439,6 @@ func cancelVMTasksTx(ctx context.Context, tx *sql.Tx, vmID int64) error {
 		WHERE vm_id = $3
 		  AND status NOT IN ('done', 'canceled')
 	`, now, now, vmID)
-	return err
-}
-
-func queueVMTaskConn(ctx context.Context, conn *sql.Conn, vmID int64, kind string, payload any) error {
-	var nextSeq int
-	if err := conn.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(seq), 0) + 1
-		FROM vm_tasks
-		WHERE vm_id = $1
-	`, vmID).Scan(&nextSeq); err != nil {
-		return err
-	}
-	payloadJSON := mustJSON(payload)
-	now := timestamp()
-	_, err := conn.ExecContext(ctx, `
-		INSERT INTO vm_tasks(vm_id, seq, kind, payload_json, status, created_at, updated_at)
-		VALUES($1,$2,$3,$4, 'pending', $5, $6)
-	`, vmID, nextSeq, kind, payloadJSON, now, now)
 	return err
 }
 
@@ -638,14 +628,26 @@ func parseTimeString(raw string) string {
 }
 
 func (s *Server) loadUserRow(ctx context.Context, username string) (*model.User, error) {
+	return loadUserRowFrom(ctx, s.db, username, false)
+}
+
+func loadUserRowForUpdate(ctx context.Context, tx *sql.Tx, username string) (*model.User, error) {
+	return loadUserRowFrom(ctx, tx, username, true)
+}
+
+func loadUserRowFrom(ctx context.Context, q vmRowQuerier, username string, forUpdate bool) (*model.User, error) {
 	var user model.User
 	var createdAt, updatedAt string
 	var lastLogin sql.NullString
-	err := s.db.QueryRowContext(ctx, `
+	query := `
 		SELECT id, username, email, name, groups_json, is_active, is_admin, created_at, updated_at, last_login_at
 		FROM users
 		WHERE username = $1
-	`, username).Scan(
+	`
+	if forUpdate {
+		query += " FOR UPDATE"
+	}
+	err := q.QueryRowContext(ctx, query, username).Scan(
 		&user.ID,
 		&user.Username,
 		&user.Email,
@@ -694,8 +696,17 @@ func (s *Server) effectiveQuota(user *model.User) quota {
 	}
 }
 
+type vmUsageQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (s *Server) listUserVMUsage(ctx context.Context, username string) (count, cpu, memory, storage int, err error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return listUserVMUsageFrom(ctx, s.db, username)
+}
+
+func listUserVMUsageFrom(ctx context.Context, q vmUsageQuerier, username string) (count, cpu, memory, storage int, err error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT config_json
 		FROM vms
 		WHERE owner_username = $1 AND deleted_at IS NULL AND managed = 1 AND quota_exempt = 0
@@ -735,8 +746,12 @@ func (s *Server) listUserVMUsage(ctx context.Context, username string) (count, c
 }
 
 func (s *Server) countUserSecurityGroups(ctx context.Context, username string) (int, error) {
+	return countUserSecurityGroupsFrom(ctx, s.db, username)
+}
+
+func countUserSecurityGroupsFrom(ctx context.Context, q vmUsageQuerier, username string) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `
+	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(1)
 		FROM security_groups
 		WHERE owner_username = $1
@@ -744,6 +759,66 @@ func (s *Server) countUserSecurityGroups(ctx context.Context, username string) (
 		return 0, err
 	}
 	return count, nil
+}
+
+var (
+	errVMQuotaExceeded                 = errors.New("quota exceeded")
+	errSecurityGroupQuotaExceeded      = errors.New("security group quota exceeded")
+	errSecurityGroupQuotaNotConfigured = errors.New("security group quota not configured")
+)
+
+func (s *Server) checkOwnerVMQuotaTx(ctx context.Context, tx *sql.Tx, owner string, cpuCores, memoryGB, diskGB int, previous *vmSummary) error {
+	quotaUser, err := loadUserRowForUpdate(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	count, usedCPU, usedMemory, usedStorage, err := listUserVMUsageFrom(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	if previous != nil && previous.DeletedAt == nil && previous.Managed && !previous.QuotaExempt && previous.OwnerUsername == owner {
+		oldCfg := map[string]any{}
+		_ = json.Unmarshal(previous.Config, &oldCfg)
+		count--
+		usedCPU -= intFromOrZero(oldCfg, "cpu_cores")
+		usedMemory -= intFromOrZero(oldCfg, "memory_gb")
+		usedStorage -= intFromOrZero(oldCfg, "disk_gb")
+	}
+	limits := s.effectiveQuota(quotaUser)
+	if count+1 > limits.Number || usedCPU+cpuCores > limits.CPU || usedMemory+memoryGB > limits.Memory || usedStorage+diskGB > limits.Storage {
+		return errVMQuotaExceeded
+	}
+	return nil
+}
+
+func (s *Server) writeOwnerVMQuotaError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errVMQuotaExceeded):
+		s.jsonError(w, http.StatusBadRequest, errVMQuotaExceeded.Error())
+	case errors.Is(err, sql.ErrNoRows):
+		s.jsonError(w, http.StatusBadRequest, "owner user not found")
+	default:
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func (s *Server) checkSecurityGroupQuotaTx(ctx context.Context, tx *sql.Tx, owner string) error {
+	quotaUser, err := loadUserRowForUpdate(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	limits := s.effectiveQuota(quotaUser)
+	if limits.SecurityGroup <= 0 {
+		return errSecurityGroupQuotaNotConfigured
+	}
+	count, err := countUserSecurityGroupsFrom(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	if count+1 > limits.SecurityGroup {
+		return errSecurityGroupQuotaExceeded
+	}
+	return nil
 }
 
 func (s *Server) clusterVMCounts(ctx context.Context, clusterKey string) (int, error) {
@@ -1037,9 +1112,21 @@ type vmRowQuerier interface {
 }
 
 func loadVMRow(ctx context.Context, q vmRowQuerier, id int64) (*vmSummary, error) {
-	row := q.QueryRowContext(ctx, `SELECT `+vmBaseSelectColumns+`, v.password, v.metrics_json
+	return loadVMRowWithLock(ctx, q, id, false)
+}
+
+func loadVMRowForUpdate(ctx context.Context, q vmRowQuerier, id int64) (*vmSummary, error) {
+	return loadVMRowWithLock(ctx, q, id, true)
+}
+
+func loadVMRowWithLock(ctx context.Context, q vmRowQuerier, id int64, forUpdate bool) (*vmSummary, error) {
+	query := `SELECT ` + vmBaseSelectColumns + `, v.password, v.metrics_json
 		FROM vms v
-		WHERE v.id = $1`, id)
+		WHERE v.id = $1`
+	if forUpdate {
+		query += " AND v.deleted_at IS NULL FOR UPDATE"
+	}
+	row := q.QueryRowContext(ctx, query, id)
 
 	var item vmSummary
 	var buf vmScanBuffers
@@ -1098,7 +1185,11 @@ func (s *Server) visibleVM(ctx context.Context, id int64, user *model.User) (*vm
 }
 
 func (s *Server) loadSecurityGroupRow(ctx context.Context, owner, name string) (*securityGroupSummary, error) {
-	row := s.db.QueryRowContext(ctx, `
+	return loadSecurityGroupRowFrom(ctx, s.db, owner, name)
+}
+
+func loadSecurityGroupRowFrom(ctx context.Context, q vmRowQuerier, owner, name string) (*securityGroupSummary, error) {
+	row := q.QueryRowContext(ctx, `
 		SELECT id, owner_username, name, rules_json, policy_in, policy_out, created_at, updated_at
 		FROM security_groups
 		WHERE owner_username = $1 AND name = $2
@@ -1116,7 +1207,11 @@ func (s *Server) loadSecurityGroupRow(ctx context.Context, owner, name string) (
 }
 
 func (s *Server) loadTemplateRow(ctx context.Context, clusterKey string, templateVMID int) (*templateSummary, error) {
-	row := s.db.QueryRowContext(ctx, `
+	return loadTemplateRowFrom(ctx, s.db, clusterKey, templateVMID)
+}
+
+func loadTemplateRowFrom(ctx context.Context, q vmRowQuerier, clusterKey string, templateVMID int) (*templateSummary, error) {
+	row := q.QueryRowContext(ctx, `
 		SELECT id, cluster_key, template_vmid, name, description, os_type, real_status_json, last_seen_at, created_at, updated_at
 		FROM templates
 		WHERE cluster_key = $1 AND template_vmid = $2
@@ -1180,6 +1275,10 @@ func (s *Server) loadSSHKeyRows(ctx context.Context, ownerUsername string) ([]ss
 }
 
 func (s *Server) loadSSHKeysByIDs(ctx context.Context, ownerUsername string, ids []int64) ([]string, error) {
+	return loadSSHKeysByIDsFrom(ctx, s.db, ownerUsername, ids)
+}
+
+func loadSSHKeysByIDsFrom(ctx context.Context, q vmRowQuerier, ownerUsername string, ids []int64) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -1193,11 +1292,15 @@ func (s *Server) loadSSHKeysByIDs(ctx context.Context, ownerUsername string, ids
 			continue
 		}
 		seen[id] = struct{}{}
-		item, err := s.loadSSHKeyRow(ctx, ownerUsername, id)
-		if err != nil {
+		var publicKey, name string
+		if err := q.QueryRowContext(ctx, `
+			SELECT public_key, name
+			FROM ssh_keys
+			WHERE owner_username = $1 AND id = $2
+		`, ownerUsername, id).Scan(&publicKey, &name); err != nil {
 			return nil, err
 		}
-		keys = append(keys, annotateSSHKeyLine(item.PublicKey, item.Name, item.OwnerUsername))
+		keys = append(keys, annotateSSHKeyLine(publicKey, name, ownerUsername))
 	}
 	return normalizeSSHKeyList(keys)
 }
@@ -1428,4 +1531,10 @@ func containsString(values []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func validResourceLimits(cluster config.Cluster, cpuKey, storageKey string, cores, memory, disk int) bool {
+	cpu, hasCPU := cluster.CPUByKey(cpuKey)
+	storage, hasStorage := cluster.StorageByKey(storageKey)
+	return hasCPU && hasStorage && cores > 0 && cores <= cpu.Limit && memory > 0 && memory <= cpu.MemoryLimit && disk > 0 && disk <= storage.Limit
 }

@@ -116,15 +116,28 @@ type vmDetailResponse struct {
 }
 
 func queueVMPowerTaskTx(ctx context.Context, tx *sql.Tx, vm *vmSummary, action string) error {
+	// The caller has locked and authorized the current VM. Only coalesce
+	// consecutive equal operations, never a start following a stop.
+	var duplicate bool
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT status IN ('pending','running') AND
+ ((kind='power' AND payload_json::jsonb->>'power'=$2) OR (kind='reboot' AND $2='reboot'))
+ FROM vm_tasks WHERE vm_id=$1 ORDER BY seq DESC LIMIT 1),false)`, vm.ID, action).Scan(&duplicate)
+	if err != nil || duplicate {
+		return err
+	}
 	prefer := map[string]any{}
 	_ = json.Unmarshal(vm.PreferStatus, &prefer)
+	// A reboot is a one-shot task. Future apply tasks should only ensure the VM is running.
 	prefer["power"] = action
+	if action == "reboot" {
+		prefer["power"] = "running"
+	}
 	prefer["generation"] = intFromOrZero(prefer, "generation") + 1
 	preferBytes, _ := json.Marshal(prefer)
 	now := timestamp()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE vms
-		SET prefer_status_json = $1, sync_state = 'pending', sync_error = NULL, updated_at = $2
+		SET prefer_status_json = $1, sync_state = 'pending', sync_error = NULL, updated_at = $2,version=version+1
 		WHERE id = $3
 	`, string(preferBytes), now, vm.ID); err != nil {
 		return err
@@ -411,16 +424,6 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "user quota is not configured")
 		return
 	}
-	count, usedCPU, usedMemory, usedStorage, err := s.listUserVMUsage(r.Context(), current.Username)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if count+1 > quota.Number || usedCPU+req.CPUCores > quota.CPU || usedMemory+req.MemoryGB > quota.Memory || usedStorage+req.DiskGB > quota.Storage {
-		s.jsonError(w, http.StatusBadRequest, "quota exceeded")
-		return
-	}
-
 	chooseUESTC := true
 	if req.UESTCRestricted != nil {
 		chooseUESTC = *req.UESTCRestricted
@@ -429,25 +432,26 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		chooseUESTC = true
 	}
 
-	conn, err := s.db.Conn(r.Context())
+	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
 
-	if _, err := conn.ExecContext(r.Context(), "BEGIN"); err != nil {
+	if err := s.checkOwnerVMQuotaTx(r.Context(), tx, current.Username, req.CPUCores, req.MemoryGB, req.DiskGB, nil); err != nil {
+		s.writeOwnerVMQuotaError(w, err)
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "pve-manage:cluster-vmid:"+req.ClusterKey); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		}
-	}()
 
-	vmid, err := nextClusterVMID(r.Context(), conn, req.ClusterKey, cluster.StartVMID, cluster.Limit)
+	vmid, err := nextClusterVMID(r.Context(), tx, req.ClusterKey, cluster.StartVMID, cluster.Limit)
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -457,7 +461,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	targetNode, err := s.choosePlacementNode(r.Context(), conn, req.ClusterKey, cpuOpt, storageOpt, req.CPUCores, req.MemoryGB, template.RealStatus)
+	targetNode, err := s.choosePlacementNode(r.Context(), tx, req.ClusterKey, cpuOpt, storageOpt, req.CPUCores, req.MemoryGB, template.RealStatus)
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -529,7 +533,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var id int64
-	err = conn.QueryRowContext(r.Context(), `
+	err = tx.QueryRowContext(r.Context(), `
 		INSERT INTO vms(
 			owner_username, cluster_key, vmid, vmname, ip, node, target_node, password,
 			sshkeys_json, shared_usernames_json, security_group_name, uestc_restricted,
@@ -539,20 +543,23 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		RETURNING id
 	`, current.Username, req.ClusterKey, vmid, req.VMName, ip, "", targetNode, password, sshkeysJSON, sharedJSON, req.SecurityGroupName, uestcRestricted, string(configJSON), string(preferJSON), string(realJSON), "pending", 1, now, now).Scan(&id)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			s.jsonError(w, http.StatusConflict, "vm conflicts with an existing vm")
+			return
+		}
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := queueVMTaskConn(r.Context(), conn, id, "provision", map[string]any{"vm_id": id}); err != nil {
+	if err := queueVMTaskTx(r.Context(), tx, id, "provision", map[string]any{"vm_id": id}); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := conn.ExecContext(r.Context(), "COMMIT"); err != nil {
+	if err := tx.Commit(); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	committed = true
 
-	vm, err := loadVMRow(r.Context(), conn, id)
+	vm, err := s.loadVMRow(r.Context(), id)
 	if err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -630,6 +637,38 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
+
+	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.jsonError(w, http.StatusNotFound, "vm not found")
+			return
+		}
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.vmVisibleToCurrentUser(vm, current) {
+		s.jsonError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	if !vm.Managed {
+		s.jsonError(w, http.StatusBadRequest, "unmanaged vm cannot be modified")
+		return
+	}
+	if vm.SyncState == "deleting" || vm.DeleteRequestedAt != nil {
+		s.jsonError(w, http.StatusBadRequest, "vm is pending deletion")
+		return
+	}
+	previousVM := *vm
 	sharedOnly := current.Username != vm.OwnerUsername && !current.IsAdmin
 	if sharedOnly {
 		if req.VMName != nil || req.Password != nil || req.CPUKey != nil || req.CPUCores != nil || req.MemoryGB != nil || req.StorageKey != nil || req.DiskGB != nil || req.BridgeKey != nil || req.BootOrder != nil || req.TemplateVMID != nil || req.SSHKeys != nil || req.SSHKeyIDs != nil || req.SharedUsernames != nil || req.SecurityGroupName != nil || req.UESTCRestricted != nil {
@@ -647,12 +686,6 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusBadRequest, "invalid power")
 			return
 		}
-		tx, err := s.db.BeginTx(r.Context(), nil)
-		if err != nil {
-			s.jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		defer func() { _ = tx.Rollback() }()
 		if err := queueVMPowerTaskTx(r.Context(), tx, vm, action); err != nil {
 			s.jsonError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -669,8 +702,6 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "permission denied")
 		return
 	}
-	previousOwner := vm.OwnerUsername
-	wasQuotaExempt := vm.QuotaExempt
 	targetOwner := vm.OwnerUsername
 	if req.OwnerUsername != nil {
 		if !current.IsAdmin {
@@ -682,7 +713,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusBadRequest, "invalid owner_username")
 			return
 		}
-		if _, err := s.loadUserRow(r.Context(), owner); err != nil {
+		if _, err := loadUserRowFrom(r.Context(), tx, owner, false); err != nil {
 			s.jsonError(w, http.StatusBadRequest, "owner user not found")
 			return
 		}
@@ -709,7 +740,6 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 	changed := false
 	rebootNeeded := false
 	currentPower := vmPowerFromRaw(vm.RealStatus)
-	pendingPower := currentPower
 
 	if req.VMName != nil {
 		name := strings.TrimSpace(*req.VMName)
@@ -727,7 +757,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			prefer["vmname"] = vm.VMName
 		}
 		if req.SecurityGroupName == nil {
-			if _, err := s.loadSecurityGroupRow(r.Context(), targetOwner, vm.SecurityGroupName); err != nil {
+			if _, err := loadSecurityGroupRowFrom(r.Context(), tx, targetOwner, vm.SecurityGroupName); err != nil {
 				s.jsonError(w, http.StatusBadRequest, "current security group not found for new owner")
 				return
 			}
@@ -736,7 +766,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		prefer["owner_username"] = vm.OwnerUsername
 		changed = true
 	}
-	if req.QuotaExempt != nil {
+	if req.QuotaExempt != nil && vm.QuotaExempt != *req.QuotaExempt {
 		vm.QuotaExempt = *req.QuotaExempt
 		cfg["quota_exempt"] = vm.QuotaExempt
 		prefer["quota_exempt"] = vm.QuotaExempt
@@ -770,7 +800,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			if len(*req.SSHKeyIDs) == 0 {
 				vm.SSHKeys = []string{}
 			} else {
-				keys, err := s.loadSSHKeysByIDs(r.Context(), targetOwner, *req.SSHKeyIDs)
+				keys, err := loadSSHKeysByIDsFrom(r.Context(), tx, targetOwner, *req.SSHKeyIDs)
 				if err != nil {
 					s.jsonError(w, http.StatusBadRequest, err.Error())
 					return
@@ -810,7 +840,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusBadRequest, "invalid security_group_name")
 			return
 		}
-		if _, err := s.loadSecurityGroupRow(r.Context(), targetOwner, *req.SecurityGroupName); err != nil {
+		if _, err := loadSecurityGroupRowFrom(r.Context(), tx, targetOwner, *req.SecurityGroupName); err != nil {
 			s.jsonError(w, http.StatusBadRequest, "security group not found or not owned by owner")
 			return
 		}
@@ -823,15 +853,6 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		vm.UESTCRestricted = *req.UESTCRestricted
 		cfg["uestc_restricted"] = vm.UESTCRestricted
 		prefer["uestc_restricted"] = vm.UESTCRestricted
-		changed = true
-	}
-	if req.Power != nil {
-		if *req.Power != "running" && *req.Power != "stopped" && *req.Power != "reboot" {
-			s.jsonError(w, http.StatusBadRequest, "invalid power")
-			return
-		}
-		prefer["power"] = *req.Power
-		pendingPower = *req.Power
 		changed = true
 	}
 	if req.CPUKey != nil || req.StorageKey != nil || req.BridgeKey != nil || req.TemplateVMID != nil || req.CPUCores != nil || req.MemoryGB != nil || req.DiskGB != nil {
@@ -893,7 +914,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			rebootNeeded = true
 		}
 		if req.TemplateVMID != nil {
-			if _, err := s.loadTemplateRow(r.Context(), vm.ClusterKey, *req.TemplateVMID); err != nil {
+			if _, err := loadTemplateRowFrom(r.Context(), tx, vm.ClusterKey, *req.TemplateVMID); err != nil {
 				s.jsonError(w, http.StatusBadRequest, "template not found")
 				return
 			}
@@ -936,7 +957,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !vm.QuotaExempt && (req.CPUCores != nil || req.MemoryGB != nil || req.DiskGB != nil || req.StorageKey != nil || req.OwnerUsername != nil || req.QuotaExempt != nil) {
+	if !vm.QuotaExempt && (req.CPUKey != nil || req.CPUCores != nil || req.MemoryGB != nil || req.DiskGB != nil || req.StorageKey != nil || req.OwnerUsername != nil || req.QuotaExempt != nil) {
 		finalCPUKey, _ := cfg["cpu_key"].(string)
 		finalCPUCores := intFromOrZero(cfg, "cpu_cores")
 		finalMemoryGB := intFromOrZero(cfg, "memory_gb")
@@ -947,45 +968,12 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 			s.jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if cpuOpt, ok := clusterCfg.CPUByKey(finalCPUKey); ok && finalCPUCores > cpuOpt.Limit {
-			s.jsonError(w, http.StatusBadRequest, "cpu_cores exceed cluster option limit")
+		if !validResourceLimits(clusterCfg, finalCPUKey, finalStorageKey, finalCPUCores, finalMemoryGB, finalDiskGB) {
+			s.jsonError(w, http.StatusBadRequest, "invalid or excessive cluster resources")
 			return
 		}
-		if cpuOpt, ok := clusterCfg.CPUByKey(finalCPUKey); ok && finalMemoryGB > cpuOpt.MemoryLimit {
-			s.jsonError(w, http.StatusBadRequest, "memory_gb exceed cluster option limit")
-			return
-		}
-		if storageOpt, ok := clusterCfg.StorageByKey(finalStorageKey); ok && finalDiskGB > storageOpt.Limit {
-			s.jsonError(w, http.StatusBadRequest, "disk_gb exceed cluster option limit")
-			return
-		}
-		quotaOwner := targetOwner
-		quotaUser := current
-		if quotaOwner != current.Username {
-			quotaUser, err = s.loadUserRow(r.Context(), quotaOwner)
-			if err != nil {
-				s.jsonError(w, http.StatusBadRequest, "owner user not found")
-				return
-			}
-		}
-		quota := s.effectiveQuota(quotaUser)
-		count, usedCPU, usedMemory, usedStorage, err := s.listUserVMUsage(r.Context(), quotaOwner)
-		if err != nil {
-			s.jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !wasQuotaExempt && previousOwner == quotaOwner {
-			count--
-			usedCPU -= intFromOrZero(oldCfg, "cpu_cores")
-			usedMemory -= intFromOrZero(oldCfg, "memory_gb")
-			usedStorage -= intFromOrZero(oldCfg, "disk_gb")
-		}
-		count++
-		usedCPU += finalCPUCores
-		usedMemory += finalMemoryGB
-		usedStorage += finalDiskGB
-		if count > quota.Number || usedCPU > quota.CPU || usedMemory > quota.Memory || usedStorage > quota.Storage {
-			s.jsonError(w, http.StatusBadRequest, "quota exceeded")
+		if err := s.checkOwnerVMQuotaTx(r.Context(), tx, targetOwner, finalCPUCores, finalMemoryGB, finalDiskGB, &previousVM); err != nil {
+			s.writeOwnerVMQuotaError(w, err)
 			return
 		}
 	}
@@ -997,13 +985,6 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 	sharedJSON := mustJSON(vm.SharedUsernames)
 	sshKeysJSON := mustJSON(vm.SSHKeys)
 
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	res, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET owner_username = $1, vmname = $2, ip = $3, node = COALESCE(node, $4), password = $5, sshkeys_json = $6, shared_usernames_json = $7, security_group_name = $8,
@@ -1012,6 +993,10 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		WHERE id = $14
 	`, vm.OwnerUsername, vm.VMName, vm.IP, vm.Node, vm.Password, sshKeysJSON, sharedJSON, vm.SecurityGroupName, boolToInt(vm.UESTCRestricted), boolToInt(vm.QuotaExempt), string(cfgBytes), string(preferBytes), now, vm.ID)
 	if err != nil {
+		if isUniqueConstraintError(err) {
+			s.jsonError(w, http.StatusConflict, "vm update conflicts with an existing vm")
+			return
+		}
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1024,7 +1009,7 @@ func (s *Server) handlePatchVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if rebootNeeded && currentPower == "running" && pendingPower != "stopped" && pendingPower != "reboot" {
+	if rebootNeeded && currentPower == "running" {
 		if err := queueVMTaskTx(r.Context(), tx, vm.ID, "reboot", map[string]any{"vm_id": vm.ID, "reason": "config_change"}); err != nil {
 			s.jsonError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1095,7 +1080,23 @@ func (s *Server) handlePowerVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
 
+	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
+	if err != nil {
+		s.jsonError(w, 409, "VM changed")
+		return
+	}
+	if !s.vmVisibleToCurrentUser(vm, current) {
+		s.jsonError(w, 403, "permission denied")
+		return
+	}
+	if !vm.Managed || vm.DeleteRequestedAt != nil || vm.DeletedAt != nil || vm.SyncState == "deleting" {
+		s.jsonError(w, 409, "VM unavailable")
+		return
+	}
 	if err := queueVMPowerTaskTx(r.Context(), tx, vm, action); err != nil {
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1165,6 +1166,10 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
+
 	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'deleting', sync_error = NULL,
@@ -1248,6 +1253,10 @@ func (s *Server) handleRestoreVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
+
 	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'pending', sync_error = NULL,
@@ -1336,6 +1345,10 @@ func (s *Server) handleDeleteNowVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if !s.reserveRequest(w, r, tx, current.Username) {
+		return
+	}
+
 	result, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET prefer_status_json = $1, sync_state = 'deleting', sync_error = NULL,
@@ -1633,25 +1646,6 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "requested resources exceed selected cluster option limit")
 		return
 	}
-	quotaUser, err := s.loadUserRow(r.Context(), req.OwnerUsername)
-	if err != nil {
-		s.jsonError(w, http.StatusBadRequest, "owner user not found")
-		return
-	}
-	quota := s.effectiveQuota(quotaUser)
-	count, usedCPU, usedMemory, usedStorage, err := s.listUserVMUsage(r.Context(), req.OwnerUsername)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	count++
-	usedCPU += req.CPUCores
-	usedMemory += req.MemoryGB
-	usedStorage += req.DiskGB
-	if !req.QuotaExempt && (count > quota.Number || usedCPU > quota.CPU || usedMemory > quota.Memory || usedStorage > quota.Storage) {
-		s.jsonError(w, http.StatusBadRequest, "quota exceeded")
-		return
-	}
 	if _, _, err := net.ParseCIDR(req.IP); err != nil {
 		s.jsonError(w, http.StatusBadRequest, "invalid cidr")
 		return
@@ -1659,7 +1653,10 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 	if req.Power == "" {
 		req.Power = "running"
 	}
-	if req.Power != "running" && req.Power != "stopped" && req.Power != "reboot" {
+	if req.Power == "reboot" {
+		req.Power = "running"
+	}
+	if req.Power != "running" && req.Power != "stopped" {
 		s.jsonError(w, http.StatusBadRequest, "invalid power")
 		return
 	}
@@ -1719,6 +1716,36 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		uestcRestricted = true
 	}
 
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	vm, err = loadVMRowForUpdate(r.Context(), tx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.jsonError(w, http.StatusNotFound, "vm not found")
+			return
+		}
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if vm.Managed {
+		s.jsonError(w, http.StatusBadRequest, "vm is already managed")
+		return
+	}
+	if vm.SyncState == "deleting" || vm.DeleteRequestedAt != nil {
+		s.jsonError(w, http.StatusBadRequest, "vm is pending deletion")
+		return
+	}
+	if !req.QuotaExempt {
+		if err := s.checkOwnerVMQuotaTx(r.Context(), tx, req.OwnerUsername, req.CPUCores, req.MemoryGB, req.DiskGB, vm); err != nil {
+			s.writeOwnerVMQuotaError(w, err)
+			return
+		}
+	}
+
 	cfgJSON, _ := json.Marshal(map[string]any{
 		"owner_username":       req.OwnerUsername,
 		"vmname":               req.VMName,
@@ -1774,13 +1801,7 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 	}
 	rebootNeeded := currentPower == "running" && req.Power == "running"
 	now := timestamp()
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(r.Context(), `
+	res, err := tx.ExecContext(r.Context(), `
 		UPDATE vms
 		SET owner_username = $1, vmname = $2, ip = $3, password = $4, sshkeys_json = $5, shared_usernames_json = $6,
 		    security_group_name = $7, uestc_restricted = $8, quota_exempt = $9, config_json = $10, prefer_status_json = $11, real_status_json = $12,
@@ -1788,8 +1809,17 @@ func (s *Server) handleAdminAdoptVM(w http.ResponseWriter, r *http.Request) {
 		    delete_execute_after = NULL, updated_at = $13, version = version + 1
 		WHERE id = $14
 	`, req.OwnerUsername, req.VMName, req.IP, password, mustJSON(sshKeys), mustJSON(sharedUsernames),
-		req.SecurityGroupName, boolToInt(uestcRestricted), boolToInt(req.QuotaExempt), string(cfgJSON), string(preferJSON), string(realJSON), now, vm.ID); err != nil {
+		req.SecurityGroupName, boolToInt(uestcRestricted), boolToInt(req.QuotaExempt), string(cfgJSON), string(preferJSON), string(realJSON), now, vm.ID)
+	if err != nil {
+		if isUniqueConstraintError(err) {
+			s.jsonError(w, http.StatusConflict, "vm adoption conflicts with an existing vm")
+			return
+		}
 		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		s.jsonError(w, http.StatusConflict, "vm adoption conflicts with current state")
 		return
 	}
 	if err := queueVMTaskTx(r.Context(), tx, vm.ID, "apply", map[string]any{"vm_id": vm.ID, "adopt": true}); err != nil {

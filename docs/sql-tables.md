@@ -14,6 +14,11 @@
 - `node_metrics`
 - `vm_tasks`
 - `maintenance_tasks`
+- `vm_request_keys`
+
+## vm_request_keys
+
+v18 新增。以 `username` 和 `request_key` 为联合主键。`created_at` 使用 TIMESTAMPTZ，按时间建立索引。请求键与业务写入在同一事务中提交，24 小时后可复用。Worker 清理过期记录。
 
 ## schema_migrations
 

@@ -307,6 +307,15 @@ ALTER TABLE vms
 		Name:    "irreversible_vm_deletion",
 		SQL:     "ALTER TABLE vms ADD COLUMN delete_started_at TEXT;",
 	},
+	{
+		Version: 18, Name: "vm_request_keys", SQL: `
+ CREATE TABLE vm_request_keys(
+   username TEXT NOT NULL, request_key TEXT NOT NULL,
+   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+   PRIMARY KEY(username, request_key)
+ );
+ CREATE INDEX vm_request_keys_created_at ON vm_request_keys(created_at);`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

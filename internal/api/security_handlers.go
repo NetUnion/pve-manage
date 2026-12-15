@@ -105,20 +105,6 @@ func (s *Server) handleCreateSecurityGroup(w http.ResponseWriter, r *http.Reques
 		s.jsonError(w, http.StatusBadRequest, "invalid security group name")
 		return
 	}
-	quota := s.effectiveQuota(current)
-	if quota.SecurityGroup <= 0 {
-		s.jsonError(w, http.StatusForbidden, "security group quota not configured")
-		return
-	}
-	count, err := s.countUserSecurityGroups(r.Context(), current.Username)
-	if err != nil {
-		s.jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if count+1 > quota.SecurityGroup {
-		s.jsonError(w, http.StatusBadRequest, "security group quota exceeded")
-		return
-	}
 	rulesJSON, err := normalizeSecurityGroupRules(req.Rules)
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, err.Error())
@@ -130,11 +116,36 @@ func (s *Server) handleCreateSecurityGroup(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	now := timestamp()
-	if _, err := s.db.ExecContext(r.Context(), `
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.checkSecurityGroupQuotaTx(r.Context(), tx, current.Username); err != nil {
+		switch {
+		case errors.Is(err, errSecurityGroupQuotaNotConfigured):
+			s.jsonError(w, http.StatusForbidden, err.Error())
+		case errors.Is(err, errSecurityGroupQuotaExceeded):
+			s.jsonError(w, http.StatusBadRequest, err.Error())
+		default:
+			s.jsonError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), `
 		INSERT INTO security_groups(owner_username, name, rules_json, policy_in, policy_out, created_at, updated_at)
 		VALUES($1,$2,$3,$4,$5,$6,$7)
 	`, current.Username, req.Name, rulesJSON, policyIn, policyOut, now, now); err != nil {
-		s.jsonError(w, http.StatusBadRequest, err.Error())
+		if isUniqueConstraintError(err) {
+			s.jsonError(w, http.StatusConflict, "security group already exists")
+			return
+		}
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true})
