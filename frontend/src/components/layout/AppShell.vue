@@ -27,7 +27,7 @@ const adminItems = [
   { label: 'VM 任务', to: '/admin/vm-tasks', icon: Activity, match: '/admin/vm-tasks' },
   { label: '全部安全组', to: '/admin/security-groups', icon: Network, match: '/admin/security-groups' },
   { label: '全部 SSH Keys', to: '/admin/ssh-keys', icon: KeyRound, match: '/admin/ssh-keys' },
-  { label: '维护任务', to: '/admin/maintenance', icon: Wrench, match: '/admin/maintenance' },
+  { label: '系统巡检', to: '/admin/maintenance', icon: Wrench, match: '/admin/maintenance' },
 ]
 const adminMenu = ref<HTMLDialogElement>()
 const initials = computed(() => (me.value?.name || me.value?.username || '?').trim().slice(0, 2).toUpperCase())

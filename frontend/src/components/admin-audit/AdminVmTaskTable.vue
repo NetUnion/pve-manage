@@ -7,7 +7,7 @@ import StatusBadge from '@/components/status/StatusBadge.vue'
 import TaskStatusBadge from './TaskStatusBadge.vue'
 import { formatDateTime, clusterLabels, displayVmName } from '@/lib/format'
 import type { AdminVMTask } from '@/lib/types'
-import { taskKindLabel, vmTaskKey } from './presentation'
+import { taskDuration, vmAction, vmTaskKey } from './presentation'
 
 const props = defineProps<{
   tasks: AdminVMTask[]
@@ -23,14 +23,11 @@ function retrying(task: AdminVMTask): boolean {
 
 <template>
   <div class="scrollbar-thin overflow-x-auto">
-    <Table class="min-w-[1360px] text-xs">
+    <Table class="min-w-[960px] text-xs">
       <TableHeader class="bg-surface-subtle/60">
         <TableRow class="hover:bg-transparent">
-          <TableHead class="w-[190px] px-3 py-2.5 text-[11px]">VM 名称</TableHead>
-          <TableHead class="w-[120px] px-3 py-2.5 text-[11px]">所有者</TableHead>
-          <TableHead class="w-[124px] px-3 py-2.5 text-[11px]">集群</TableHead>
-          <TableHead class="w-[88px] px-3 py-2.5 text-[11px]">节点</TableHead>
-          <TableHead class="w-[64px] px-3 py-2.5 text-[11px]">VMID</TableHead>
+          <TableHead class="w-[190px] px-3 py-2.5 text-[11px]">虚拟机 / 所有者</TableHead>
+          <TableHead class="w-[124px] px-3 py-2.5 text-[11px]">集群 / 节点</TableHead>
           <TableHead class="w-[210px] px-3 py-2.5 text-[11px]">任务</TableHead>
           <TableHead class="w-[92px] px-3 py-2.5 text-[11px]">任务状态</TableHead>
           <TableHead class="w-[220px] px-3 py-2.5 text-[11px]">错误</TableHead>
@@ -49,33 +46,24 @@ function retrying(task: AdminVMTask): boolean {
             >
               {{ displayVmName(task) }}
             </RouterLink>
-            <div class="mt-0.5 font-mono text-[10px] text-muted-foreground">vm #{{ task.vm_id }}</div>
+            <div class="mt-0.5 font-mono text-[10px] text-muted-foreground">VMID {{ task.vmid }} · {{ task.owner_username }}</div>
           </TableCell>
           <TableCell class="px-3 py-2.5">
-            <span class="font-mono text-[11px] text-foreground/90">{{ task.owner_username }}</span>
-          </TableCell>
-          <TableCell class="px-3 py-2.5">
-            <span class="text-[11px] text-foreground/90" :title="task.cluster_key">
-              {{ clusterLabels[task.cluster_key] ?? task.cluster_key }}
-            </span>
-          </TableCell>
-          <TableCell class="px-3 py-2.5">
-            <span class="font-mono text-[11px] text-foreground/90">{{ task.node || '—' }}</span>
-          </TableCell>
-          <TableCell class="px-3 py-2.5">
-            <span class="font-mono text-[11px] tabular-nums text-foreground/90">{{ task.vmid }}</span>
+            <div :title="task.cluster_key">{{ clusterLabels[task.cluster_key] ?? task.cluster_key }}</div>
+            <div class="mt-1 font-mono text-[11px] text-muted-foreground">{{ task.node || '—' }}</div>
           </TableCell>
           <TableCell class="px-3 py-2.5">
             <div class="font-medium text-foreground">
-              {{ taskKindLabel(task.kind) }}
+              {{ vmAction(task) }}
               <span class="font-normal text-muted-foreground">#{{ task.seq }}</span>
             </div>
             <div class="mt-0.5 font-mono text-[10px] text-muted-foreground">
-              kind {{ task.kind }} · task #{{ task.id }} · 执行 {{ task.attempt_count }} 次
+              任务 #{{ task.id }} · 执行 {{ task.attempt_count }} 次
             </div>
           </TableCell>
           <TableCell class="px-3 py-2.5">
             <TaskStatusBadge :status="task.status" />
+            <div v-if="task.finished_at" class="mt-1 text-[11px] tabular-nums text-muted-foreground">{{ taskDuration(task) }}</div>
           </TableCell>
           <TableCell class="px-3 py-2.5">
             <span

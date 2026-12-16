@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { taskDuration, taskKindLabel } from './presentation'
 import TaskStatusBadge from './TaskStatusBadge.vue'
 import { formatDateTime } from '@/lib/format'
 import type { MaintenanceTask } from '@/lib/types'
@@ -9,16 +10,16 @@ defineProps<{ tasks: MaintenanceTask[] }>()
 
 <template>
   <div class="scrollbar-thin overflow-x-auto">
-    <Table class="min-w-[1040px] text-xs">
+    <Table class="min-w-[820px] text-xs">
       <TableHeader class="bg-surface-subtle/60">
         <TableRow class="hover:bg-transparent">
           <TableHead class="w-[76px] px-4 py-2.5 text-[11px]">任务 ID</TableHead>
-          <TableHead class="w-[190px] px-4 py-2.5 text-[11px]">Kind</TableHead>
+          <TableHead class="w-[190px] px-4 py-2.5 text-[11px]">任务</TableHead>
           <TableHead class="w-[104px] px-4 py-2.5 text-[11px]">状态</TableHead>
           <TableHead class="px-4 py-2.5 text-[11px]">错误</TableHead>
           <TableHead class="w-[132px] px-4 py-2.5 text-[11px]">创建时间</TableHead>
           <TableHead class="w-[132px] px-4 py-2.5 text-[11px]">开始时间</TableHead>
-          <TableHead class="w-[132px] px-4 py-2.5 text-[11px]">更新时间</TableHead>
+          <TableHead class="w-[132px] px-4 py-2.5 text-[11px]">耗时</TableHead>
           <TableHead class="w-[132px] px-4 py-2.5 text-[11px]">结束时间</TableHead>
         </TableRow>
       </TableHeader>
@@ -28,7 +29,8 @@ defineProps<{ tasks: MaintenanceTask[] }>()
             <span class="font-mono text-[11px] tabular-nums text-muted-foreground">#{{ task.id }}</span>
           </TableCell>
           <TableCell class="px-4 py-3">
-            <span class="font-mono text-[11px] font-medium text-foreground">{{ task.kind }}</span>
+            <span class="text-xs font-medium text-foreground">{{ taskKindLabel(task.kind) }}</span>
+            <div class="mt-1 text-[11px] text-muted-foreground">{{ task.payload?.requested_by ? '手动 · ' + task.payload.requested_by : '自动' }}</div>
           </TableCell>
           <TableCell class="px-4 py-3">
             <TaskStatusBadge :status="task.status" />
@@ -49,7 +51,7 @@ defineProps<{ tasks: MaintenanceTask[] }>()
             {{ formatDateTime(task.started_at) }}
           </TableCell>
           <TableCell class="px-4 py-3 text-[11px] text-muted-foreground" :title="task.updated_at">
-            {{ formatDateTime(task.updated_at) }}
+            {{ taskDuration(task) }}
           </TableCell>
           <TableCell class="px-4 py-3 text-[11px] text-muted-foreground" :title="task.finished_at ?? undefined">
             {{ formatDateTime(task.finished_at) }}

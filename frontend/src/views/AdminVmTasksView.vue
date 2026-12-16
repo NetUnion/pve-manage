@@ -5,7 +5,7 @@ import { Activity } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import AuditPageHeader from '@/components/admin-audit/AuditPageHeader.vue'
 import AdminVmTaskTable from '@/components/admin-audit/AdminVmTaskTable.vue'
-import { isActiveTaskStatus, taskKindLabel, taskStatusLabel, vmTaskKey } from '@/components/admin-audit/presentation'
+import { isActiveTaskStatus, taskKindLabel, taskStatusLabel, vmAction, vmTaskKey } from '@/components/admin-audit/presentation'
 import StatePanel from '@/components/feedback/StatePanel.vue'
 import ResourceListSkeleton from '@/components/resources/ResourceListSkeleton.vue'
 import ResourceToolbar from '@/components/resources/ResourceToolbar.vue'
@@ -15,16 +15,26 @@ import { clusterLabels, displayVmName, formatDateTime } from '@/lib/format'
 import { invalidateVmQueries, queryKeys } from '@/lib/query-client'
 import type { AdminVMTask, Items } from '@/lib/types'
 
-const includeCompleted = ref(false)
+const status = ref('all')
+const filters = [
+  { value: 'all', label: '全部' },
+  { value: 'active', label: '排队与执行中' },
+  { value: 'failed', label: '失败' },
+  { value: 'done', label: '已完成' },
+]
+
+function matches(task: AdminVMTask, value: string) {
+  return value === 'all' || (value === 'active' ? isActiveTaskStatus(task.status) : task.status === value)
+}
 const retryingKeys = ref<string[]>([])
 
 const { data, isPending, isFetching, isError, error, refetch } = useQuery({
-  queryKey: computed(() => [...queryKeys.adminVmTasks, includeCompleted.value ? '1' : '0'] as const),
-  queryFn: ({ queryKey }) => listAdminVMTasks(queryKey[queryKey.length - 1] === '1'),
+  queryKey: [...queryKeys.adminVmTasks, '1'],
+  queryFn: () => listAdminVMTasks(true),
   refetchInterval: (query) => {
     const result = query.state.data as Items<AdminVMTask> | undefined
     const items = result?.items
-    return Array.isArray(items) && items.some((task) => isActiveTaskStatus(task.status)) ? 5_000 : false
+    return Array.isArray(items) && items.some((task) => isActiveTaskStatus(task.status)) ? 5_000 : 30_000
   },
   refetchIntervalInBackground: false,
 })
@@ -34,8 +44,9 @@ const search = ref('')
 
 const filteredTasks = computed<AdminVMTask[]>(() => {
   const query = search.value.trim().toLowerCase()
-  if (!query) return tasks.value
   return tasks.value.filter((task) => {
+    if (!matches(task, status.value)) return false
+    if (!query) return true
     const fields = [
       task.owner_username,
       task.vmname,
@@ -46,6 +57,7 @@ const filteredTasks = computed<AdminVMTask[]>(() => {
       String(task.seq),
       task.kind,
       taskKindLabel(task.kind),
+      vmAction(task),
       task.status,
       taskStatusLabel(task.status),
       task.node ?? '',
@@ -59,7 +71,7 @@ const filteredTasks = computed<AdminVMTask[]>(() => {
   })
 })
 
-const hasActiveFilters = computed(() => search.value.trim() !== '')
+const hasActiveFilters = computed(() => search.value.trim() !== '' || status.value !== 'all')
 const errorMessage = computed(() =>
   error.value instanceof Error && error.value.message
     ? error.value.message
@@ -71,6 +83,7 @@ function refresh() {
 }
 
 function clearFilters() {
+  status.value = 'all'
   search.value = ''
 }
 
@@ -98,7 +111,7 @@ async function handleRetry(task: AdminVMTask) {
       title="VM 任务"
       refresh-label="刷新 VM 任务列表"
       :refreshing="isFetching"
-      badge="管理员视图"
+      badge="结束后保留 24 小时"
       @refresh="refresh"
     />
 
@@ -114,8 +127,21 @@ async function handleRetry(task: AdminVMTask) {
 
     <ResourceListSkeleton v-else-if="isPending" label="正在加载 VM 任务列表" />
 
-    <template v-else-if="tasks.length > 0 || hasActiveFilters">
+    <template v-else>
       <section class="panel overflow-hidden" aria-label="VM 任务列表">
+        <div class="flex flex-wrap gap-1 border-b border-border p-2" role="group" aria-label="筛选 VM 任务状态">
+          <Button
+            v-for="filter in filters" :key="filter.value"
+            size="sm" :variant="status === filter.value ? 'secondary' : 'ghost'"
+            :aria-pressed="status === filter.value"
+            @click="status = filter.value"
+          >
+            {{ filter.label }}
+            <span class="font-mono text-xs tabular-nums" :class="filter.value === 'failed' && tasks.some(t => t.status === 'failed') ? 'text-danger' : 'text-muted-foreground'">
+              {{ tasks.filter(t => matches(t, filter.value)).length }}
+            </span>
+          </Button>
+        </div>
         <ResourceToolbar
           v-model:search="search"
           :result-count="filteredTasks.length"
@@ -125,14 +151,7 @@ async function handleRetry(task: AdminVMTask) {
           search-label="搜索 VM 任务"
           :has-active-filters="hasActiveFilters"
           @clear="clearFilters"
-        >
-          <template #filters>
-            <label class="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-xs text-foreground shadow-xs">
-              <input v-model="includeCompleted" type="checkbox" class="size-3.5 accent-primary" />
-              显示已完成任务
-            </label>
-          </template>
-        </ResourceToolbar>
+        />
 
         <AdminVmTaskTable
           v-if="filteredTasks.length > 0"
@@ -140,24 +159,11 @@ async function handleRetry(task: AdminVMTask) {
           :retrying-keys="retryingKeys"
           @retry="handleRetry"
         />
-        <StatePanel
-          v-else
-          type="empty"
-          compact
-          title="没有匹配的 VM 任务"
-          :description="`当前搜索条件下没有结果（共 ${tasks.length} 条任务）。`"
-        >
-          <Button variant="outline" size="sm" class="mt-5" @click="clearFilters">清除搜索</Button>
+        <StatePanel v-else-if="hasActiveFilters" type="empty" compact title="没有匹配的 VM 任务" description="可以切换状态或清除搜索条件。">
+          <Button variant="outline" size="sm" class="mt-5" @click="clearFilters">查看全部任务</Button>
         </StatePanel>
+        <StatePanel v-else type="empty" title="暂无 VM 任务" description="当前没有进行中的任务，最近 24 小时也没有可显示的历史记录。" />
       </section>
     </template>
-
-    <div v-else class="panel">
-      <StatePanel
-        type="empty"
-        :title="includeCompleted ? '暂无 VM 任务' : '暂无未完成 VM 任务'"
-        :description="includeCompleted ? '当前没有可显示的 VM 任务记录。' : '当前没有等待中、执行中或失败的 VM 任务。勾选“显示已完成任务”可查看历史记录。'"
-      />
-    </div>
   </div>
 </template>

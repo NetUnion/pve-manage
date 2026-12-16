@@ -509,6 +509,10 @@ func seedRealBrowserVMs(t *testing.T, database *sql.DB) map[string]int64 {
 		}
 		ids[seed.name] = id
 	}
+	if _, err := database.Exec(`INSERT INTO vm_tasks(vm_id,seq,kind,payload_json,status,attempt_count,created_at,updated_at,started_at,finished_at)
+ VALUES($1,1,'power','{"power":"stopped"}','done',1,$2,$2,$2,$2)`, ids["other-private"], now); err != nil {
+		t.Fatal(err)
+	}
 	return ids
 }
 

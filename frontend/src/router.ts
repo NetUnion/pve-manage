@@ -36,7 +36,7 @@ const router = createRouter({
         { path: 'admin/vm-tasks', name: 'admin-vm-tasks', component: () => import('@/views/AdminVmTasksView.vue'), meta: { title: 'VM 任务', section: '管理员', requiresAdmin: true } },
         { path: 'admin/security-groups', name: 'admin-security-groups', component: () => import('@/views/AdminSecurityGroupsView.vue'), meta: { title: '全部安全组', section: '管理员', requiresAdmin: true } },
         { path: 'admin/ssh-keys', name: 'admin-ssh-keys', component: () => import('@/views/AdminSshKeysView.vue'), meta: { title: '全部 SSH Keys', section: '管理员', requiresAdmin: true } },
-        { path: 'admin/maintenance', name: 'admin-maintenance', component: () => import('@/views/AdminMaintenanceView.vue'), meta: { title: '维护任务', section: '管理员', requiresAdmin: true } },
+        { path: 'admin/maintenance', name: 'admin-maintenance', component: () => import('@/views/AdminMaintenanceView.vue'), meta: { title: '系统巡检', section: '管理员', requiresAdmin: true } },
       ],
     },
     { path: '/legacy', component: () => import('@/components/layout/LegacyRedirect.vue'), props: { path: '/vms' }, meta: { title: '旧版控制台' } },

@@ -367,3 +367,34 @@ test('不可逆删除开始后，列表和详情均不能发起恢复', async ({
     await expect(page.getByRole('button', { name: '恢复删除 alice-web' })).toHaveCount(0)
   }
 })
+
+test('VM 任务仅有已完成记录时仍可见，空筛选可以恢复', async ({ page }) => {
+  const state = await setup(page)
+  state.adminVmTasks = [{ ...state.adminVmTasks[0], status: 'done', error: null, kind: 'power', payload: { power: 'running' } }]
+  await page.goto('/admin/vm-tasks')
+  await expect(page.getByText('开机', { exact: false }).first()).toBeVisible()
+  await page.getByRole('button', { name: '排队与执行中 0' }).click()
+  await expect(page.getByText('没有匹配的 VM 任务')).toBeVisible()
+  await page.getByRole('button', { name: '查看全部任务' }).click()
+  await expect(page.getByRole('button', { name: '已完成 1' })).toBeVisible()
+  state.adminVmTasks = []
+  await page.getByRole('button', { name: '刷新 VM 任务列表' }).click()
+  await expect(page.getByText('暂无 VM 任务')).toBeVisible()
+  await expect(page.getByRole('button', { name: '全部 0' })).toBeVisible()
+})
+
+test('系统巡检展示全天统计、步骤结果和手动触发状态', async ({ page }) => {
+  const state = await setup(page)
+  state.maintenanceTasks[0].kind = 'inventory_scan'
+  state.maintenanceTasks[0].payload = { steps: { templates: 'done', nodes: 'done', vms: 'done', metrics: 'failed' } }
+  state.maintenanceTasks[0].status = 'failed'
+  await page.goto('/admin/maintenance')
+  const overview = page.getByRole('region', { name: '巡检概览' })
+  await expect(overview).toContainText('99%')
+  await expect(overview).toContainText('虚拟机指标 失败')
+  await page.getByRole('button', { name: '立即巡检' }).click()
+  await expect(page.getByRole('button', { name: '巡检已安排' })).toBeDisabled()
+  expect(state.requests.filter(path => path === 'POST /api/admin/maintenance-tasks/inventory-scan')).toHaveLength(1)
+  await page.setViewportSize({ width: 390, height: 840 })
+  await expectNoDocumentOverflow(page)
+})

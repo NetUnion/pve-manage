@@ -281,7 +281,7 @@ const state = {
     { key: 'cluster' as VMTableSortKey, dir: 'asc' as 'asc' | 'desc' },
   ],
   adminShowLowVmid: false,
-  adminShowCompletedTasks: false,
+  adminShowCompletedTasks: true,
   detailVM: null as VM | null,
   vmDialogMode: 'create' as 'create' | 'edit' | 'adopt',
   vmDialogVm: null as VM | null,

@@ -129,7 +129,12 @@ export const listAdminUsers = () => api<Items<UserRow>>('/api/admin/users')
 export const listAdminSecurityGroups = () => api<Items<SecurityGroup>>('/api/admin/security-groups')
 export const listAdminSSHKeys = () => api<Items<SSHKey>>('/api/admin/ssh-keys')
 export const listAdminVMTasks = (includeCompleted = false) => api<Items<AdminVMTask>>(`/api/admin/vm-tasks?include_completed=${includeCompleted ? '1' : '0'}`)
-export const listMaintenanceTasks = () => api<Items<MaintenanceTask>>('/api/admin/maintenance-tasks')
+export const listMaintenanceTasks = () => api<Items<MaintenanceTask> & {
+  inventory?: { succeeded: number; failed: number; next_at: string | null }
+}>('/api/admin/maintenance-tasks')
+export const requestInventoryScan = () => api<{ id: number; created: boolean }>(
+  '/api/admin/maintenance-tasks/inventory-scan', { method: 'POST' },
+)
 
 export async function logout() {
   const response = await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', redirect: 'manual' })

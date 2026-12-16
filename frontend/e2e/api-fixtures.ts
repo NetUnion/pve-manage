@@ -211,7 +211,11 @@ export async function installApiFixture(page: Page, state = createApiFixture()) 
     if (path === '/api/templates') return json({ items: state.templates.filter((item) => !url.searchParams.get('cluster_key') || item.cluster_key === url.searchParams.get('cluster_key')) })
     if (path === '/api/admin/users') return json({ items: [state.me, { username: 'bob', name: 'Bob Tester', email: 'bob@example.test', groups: ['developers'], is_admin: false, quota: state.me.quota, usage: { count: 1, cpu: 2, memory: 4, storage: 40, security_group: 0 } }] })
     if (path === '/api/admin/vm-tasks') return json({ items: state.adminVmTasks.filter((task) => url.searchParams.get('include_completed') === '1' || task.status === 'pending' || task.status === 'running' || task.status === 'failed') })
-    if (path === '/api/admin/maintenance-tasks') return json({ items: state.maintenanceTasks })
+    if (path === '/api/admin/maintenance-tasks/inventory-scan' && method === 'POST') {
+      state.maintenanceTasks.unshift({ id: 801, kind: 'inventory_scan', payload: { requested_by: 'admin' }, status: 'pending', created_at: '2026-12-15T00:05:00Z', updated_at: '2026-12-15T00:05:00Z' })
+      return json({ id: 801, created: true }, 202)
+    }
+    if (path === '/api/admin/maintenance-tasks') return json({ items: state.maintenanceTasks, inventory: { succeeded: 99, failed: 1, next_at: null } })
     return json({ error: `unhandled fixture route ${record}` }, 500)
   })
   return state

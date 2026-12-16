@@ -2,6 +2,8 @@ import type { AdminVMTask, SecurityGroupRule } from '@/lib/types'
 
 export function taskKindLabel(kind: string): string {
   switch (kind) {
+    case 'inventory_scan':
+      return 'PVE 资源巡检'
     case 'provision':
       return '创建'
     case 'apply':
@@ -82,4 +84,25 @@ export async function writeClipboard(text: string): Promise<boolean> {
   } finally {
     document.body.removeChild(textarea)
   }
+}
+
+export function vmAction(task: AdminVMTask): string {
+  if (task.kind === 'power') {
+    switch (task.payload?.power) {
+      case 'running': return '开机'
+      case 'stopped': return '关机'
+      case 'reboot': return '重启'
+    }
+  }
+  if (task.kind === 'apply' && task.payload?.adopt) return '接管'
+  return taskKindLabel(task.kind)
+}
+
+export function taskDuration(task: { started_at?: string | null; finished_at?: string | null }): string {
+  if (!task.started_at || !task.finished_at) return '—'
+  const seconds = (Date.parse(task.finished_at) - Date.parse(task.started_at)) / 1000
+  if (!Number.isFinite(seconds) || seconds < 0) return '—'
+  if (seconds < 1) return `${Math.round(seconds * 1000)} ms`
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`
+  return `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`
 }

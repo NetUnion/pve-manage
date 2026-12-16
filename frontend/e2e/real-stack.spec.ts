@@ -46,6 +46,19 @@ async function openQuotaDialog(page: Page, vmName: string) {
   return { row, dialog }
 }
 
+test('管理员可查看已完成的 VM 任务并提交全局巡检', async ({ page }) => {
+  await loginDeepLink(page, '/admin/vm-tasks', 'admin-user', true)
+  const row = page.getByRole('row').filter({ hasText: 'other-private' })
+  await expect(row).toContainText('关机')
+  await expect(row).toContainText('已完成')
+  await page.goto(appURL + '/admin/maintenance')
+  const submitted = page.waitForResponse(r => r.url().endsWith('/api/admin/maintenance-tasks/inventory-scan'))
+  await page.getByRole('button', { name: '立即巡检' }).click()
+  expect((await submitted).status()).toBe(202)
+  await expect(page.getByText('手动 · admin-user')).toBeVisible()
+  await expect(page.getByRole('button', { name: '巡检已安排' })).toBeDisabled()
+})
+
 test('owner：实际 OIDC 深链接、owner 凭据与越权拒绝', async ({ page }) => {
   const errors = observeRealTraffic(page)
   await loginDeepLink(page, `/vms/${primaryID}`, 'owner-user')
