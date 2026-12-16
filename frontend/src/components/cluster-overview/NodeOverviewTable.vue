@@ -153,14 +153,12 @@ function toggle(name: string) {
           </TableRow>
           <TableRow v-if="expanded.has(row.node.name)" :data-node-details="row.node.name" class="bg-surface-subtle/45 hover:bg-surface-subtle/45">
             <TableCell :colspan="5" class="p-3">
-              <div :id="detailsId(row.node.name)" class="grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
-                <section class="min-w-0 rounded-lg border border-border bg-card p-3" :aria-label="`${row.node.name} 完整趋势`">
+              <div :id="detailsId(row.node.name)" class="grid min-w-0 items-stretch gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+                <section class="h-full min-w-0 rounded-lg border border-border bg-card p-3" :aria-label="`${row.node.name} 完整趋势`">
                   <h4 class="mb-2 text-xs font-semibold">{{ row.node.name }} · CPU 与内存完整趋势</h4>
                   <MiniTrend :label="`${row.node.name} CPU 与内存`" :series="row.trendSeries" :now="now" :range="range" />
                 </section>
-                <div v-if="row.localStorages.length" class="grid min-w-0 content-start gap-3">
-                  <StorageTrendDetails v-for="item in row.localStorages" :key="`${item.storage.key}:${item.storage.nodes.join(',')}`" :item="item" :now="now" :range="range" />
-                </div>
+                <StorageTrendDetails v-if="row.localStorages.length" :items="row.localStorages" :item="row.localStorages[0]" :now="now" :range="range" class="h-full" />
               </div>
             </TableCell>
           </TableRow>
@@ -234,7 +232,7 @@ function toggle(name: string) {
           <h4 class="mb-2 text-xs font-semibold">{{ row.node.name }} · CPU 与内存完整趋势</h4>
           <MiniTrend :label="`${row.node.name} CPU 与内存`" :series="row.trendSeries" :now="now" :range="range" />
         </section>
-        <StorageTrendDetails v-for="item in row.localStorages" :key="`${item.storage.key}:${item.storage.nodes.join(',')}`" :item="item" :now="now" :range="range" />
+        <StorageTrendDetails v-if="row.localStorages.length" :items="row.localStorages" :item="row.localStorages[0]" :now="now" :range="range" />
       </div>
     </article>
   </div>
