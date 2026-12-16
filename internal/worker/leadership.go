@@ -5,12 +5,32 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"sync"
 	"time"
 )
 
+// A QueryRow on a pinned pgx connection is busy until Scan has consumed
+// the result. Serialize that whole interval with writes and heartbeat probes.
+// Neither queue holds this mutex while talking to PVE.
+type leaderSession struct {
+	conn *sql.Conn
+	mu   sync.Mutex
+}
+
+func (s *leaderSession) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn.ExecContext(ctx, query, args...)
+}
+
+func (s *leaderSession) ping(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn.PingContext(ctx)
+}
+
 type controlSession interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func (w *Worker) control() controlSession {
@@ -23,29 +43,31 @@ func (w *Worker) control() controlSession {
 // Keep a dedicated PostgreSQL session for the lifetime of the single active
 // worker. Closing a sql.Conn normally returns its session (and locks) to the
 // pool, so discard this connection instead.
-func (w *Worker) acquireLeadership(ctx context.Context) (*sql.Conn, error) {
+func (w *Worker) acquireLeadership(ctx context.Context) (*leaderSession, error) {
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
+	session := &leaderSession{conn: conn}
 	var acquired bool
 	if err = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(18276, 1)").Scan(&acquired); err != nil {
-		discardLeader(conn)
+		discardLeader(session)
 		return nil, err
 	}
 	if !acquired {
 		conn.Close()
 		return nil, errors.New("another worker is active")
 	}
-	return conn, nil
+	return session, nil
 }
 
-func discardLeader(conn *sql.Conn) {
+func discardLeader(session *leaderSession) {
+	conn := session.conn
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	_ = conn.Close()
 }
 
-func monitorLeader(ctx context.Context, conn *sql.Conn, cancel context.CancelFunc, done chan struct{}) {
+func monitorLeader(ctx context.Context, conn *leaderSession, cancel context.CancelFunc, done chan struct{}) {
 	defer close(done)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -55,7 +77,7 @@ func monitorLeader(ctx context.Context, conn *sql.Conn, cancel context.CancelFun
 			return
 		case <-tick.C:
 			probe, stop := context.WithTimeout(ctx, 3*time.Second)
-			err := conn.PingContext(probe)
+			err := conn.ping(probe)
 			stop()
 			if err != nil {
 				cancel()
@@ -92,7 +114,13 @@ func (w *Worker) beginCleanup(ctx context.Context, vm vmRow, taskID int64) error
 }
 func (w *Worker) checkDeletion(ctx context.Context, vm vmRow, taskID int64, started bool) error {
 	var ok bool
-	err := w.control().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM vms`+deletionMatch+` AND (NOT $5 OR delete_started_at IS NOT NULL))`, vm.ID, vm.Version, vm.DeleteRequestedAt.String, taskID, started).Scan(&ok)
+	queryRow := w.db.QueryRowContext
+	if w.leader != nil {
+		w.leader.mu.Lock()
+		defer w.leader.mu.Unlock()
+		queryRow = w.leader.conn.QueryRowContext
+	}
+	err := queryRow(ctx, `SELECT EXISTS(SELECT 1 FROM vms`+deletionMatch+` AND (NOT $5 OR delete_started_at IS NOT NULL))`, vm.ID, vm.Version, vm.DeleteRequestedAt.String, taskID, started).Scan(&ok)
 	if err != nil {
 		return err
 	}

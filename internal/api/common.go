@@ -306,7 +306,7 @@ func (s *Server) loadAllVMTasks(ctx context.Context, includeCompleted bool) ([]a
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
 			vt.id, vt.vm_id, vt.seq, vt.kind, vt.payload_json, vt.status, vt.error, vt.attempt_count, vt.created_at, vt.updated_at, vt.started_at, vt.finished_at,
-			v.owner_username, v.cluster_key, v.vmid, v.vmname, v.node, v.managed, v.quota_exempt, v.sync_state
+			v.owner_username, v.cluster_key, v.vmid, v.vmname, COALESCE(v.node,''), v.managed, v.quota_exempt, v.sync_state
 		FROM vm_tasks vt
 		JOIN vms v ON v.id = vt.vm_id
 		WHERE vt.status <> 'canceled'

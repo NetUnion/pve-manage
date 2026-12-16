@@ -426,9 +426,17 @@ worker 对任务初次失败最多自动重试 5 次，重试间隔依次为 1�
 - VM 创建和普通用户编辑不会使用这里返回的全量 key。
 - 管理员从 `Admin / All VMs` 编辑或接管 VM 时，会使用这里的全量结果，但前端按目标 owner 过滤展示，后端也按目标 owner 校验 `ssh_key_ids`。
 
+### `GET /api/admin/vm-tasks`
+
+管理员查看全局 VM 任务。默认返回等待、执行中及失败的任务。传入 `include_completed=1` 时还会返回已完成的任务，两个视图均排除已取消任务。控制台默认使用包含已完成任务的视图。具有结束时间的历史任务通常保留 24 小时。
+
 ### `GET /api/admin/maintenance-tasks`
 
-返回全量维护任务记录。
+`items` 按 ID 倒序返回最近 50 条维护任务。`inventory.succeeded` 和 `inventory.failed` 统计过去 24 小时内结束的巡检尝试，统计范围覆盖完整保留期。`inventory.next_at` 为预计下次自动巡检或重试的时间，等待执行、执行中或尚无记录时为空。
+
+### `POST /api/admin/maintenance-tasks/inventory-scan`
+
+管理员可提交一次 PVE 资源巡检。无需请求体。新任务返回 HTTP 202 和 `{"id":123,"created":true}`。若已有巡检排队、运行或刚刚结束不足一分钟，返回 HTTP 200、已有记录 ID 及 `created=false`。请求成功仅表示已受理，执行结果请查看维护任务列表。
 
 ## 任务与状态说明
 

@@ -122,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/security-groups", s.handleAdminListSecurityGroups)
 		r.Get("/ssh-keys", s.handleAdminListSSHKeys)
 		r.Get("/maintenance-tasks", s.handleAdminListMaintenanceTasks)
+		r.Post("/maintenance-tasks/inventory-scan", s.handleAdminScan)
 		r.Patch("/vms/{id}", s.handleAdminPatchVM)
 		r.Post("/vms/{id}/adopt", s.handleAdminAdoptVM)
 		r.Patch("/vms/{id}/quota-exempt", s.handleAdminSetQuotaExempt)
