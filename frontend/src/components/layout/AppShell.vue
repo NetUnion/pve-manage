@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
-import { Activity, ChevronRight, FileStack, KeyRound, LogOut, Menu, X, Moon, Network, Server, ShieldCheck, Sun, Users, Wrench } from '@lucide/vue'
+import { Activity, ChevronRight, FileStack, KeyRound, LayoutDashboard, LogOut, Menu, X, Moon, Network, Server, ShieldCheck, Sun, Users, Wrench } from '@lucide/vue'
 import BrandMark from './BrandMark.vue'
 import { Button } from '@/components/ui/button'
 import { useSession, clearUserQueries, setLogoutInProgress } from '@/composables/useSession'
@@ -16,6 +16,7 @@ const { me, isAdmin } = useSession()
 const loggingOut = ref(false)
 
 const workspaceItems = [
+  { label: '集群概览', to: '/clusters', icon: LayoutDashboard, match: '/clusters' },
   { label: '虚拟机', to: '/vms', icon: Server, match: '/vms' },
   { label: '安全组', to: '/security-groups', icon: ShieldCheck, match: '/security-groups' },
   { label: 'SSH Keys', to: '/ssh-keys', icon: KeyRound, match: '/ssh-keys' },

@@ -293,6 +293,7 @@ func TestProductionBrowserIntegration(t *testing.T) {
 
 	provider := newRealBrowserOIDC(t)
 	ids := seedRealBrowserVMs(t, database)
+	seedRealBrowserClusterOverview(t, database)
 	app := newRealBrowserServer(t, provider, database, 3600)
 	expiryApp := newRealBrowserServer(t, provider, database, 2)
 	assertRealBrowserProductionAssets(t, app.URL)
@@ -361,6 +362,10 @@ cluster:
       local:
         name: Local
         limit: 100
+        node: [pve-a, pve-b]
+      shared-nas:
+        name: Integration NAS
+        limit: 1000
         node: [pve-a, pve-b]
     network:
       uestc: choose
@@ -514,6 +519,85 @@ func seedRealBrowserVMs(t *testing.T, database *sql.DB) map[string]int64 {
 		t.Fatal(err)
 	}
 	return ids
+}
+
+func seedRealBrowserClusterOverview(t *testing.T, database *sql.DB) {
+	t.Helper()
+	const gib int64 = 1024 * 1024 * 1024
+	recordedAt := time.Now().UTC().Truncate(time.Second)
+	type nodeSeed struct {
+		name, status, model string
+		cpus                int
+		cpuRatio            float64
+		memUsed, memTotal   int64
+		vmCount             int
+	}
+	nodes := []nodeSeed{
+		{name: "pve-a", status: "online", model: "Browser Integration CPU", cpus: 32, cpuRatio: 0.25, memUsed: 32 * gib, memTotal: 128 * gib, vmCount: 12},
+		{name: "pve-b", status: "offline", model: "Browser Integration CPU", cpus: 32, cpuRatio: 0, memUsed: 0, memTotal: 128 * gib, vmCount: 4},
+	}
+	for _, node := range nodes {
+		samples := []struct {
+			at       time.Time
+			cpuRatio float64
+			memUsed  int64
+		}{
+			{at: recordedAt.Add(-time.Hour), cpuRatio: node.cpuRatio / 2, memUsed: node.memUsed / 2},
+			{at: recordedAt, cpuRatio: node.cpuRatio, memUsed: node.memUsed},
+		}
+		for _, sample := range samples {
+			if _, err := database.ExecContext(t.Context(), `
+				INSERT INTO cluster_node_samples(
+					cluster_key,node,status,cpu_model,cpus,cpu_ratio,mem_used,mem_total,recorded_at
+				) VALUES('alpha',$1,$2,$3,$4,$5,$6,$7,$8)
+			`, node.name, node.status, node.model, node.cpus, sample.cpuRatio, sample.memUsed, node.memTotal, sample.at); err != nil {
+				t.Fatalf("seed cluster node %s at %s: %v", node.name, sample.at, err)
+			}
+		}
+		if _, err := database.ExecContext(t.Context(), `
+			INSERT INTO cluster_node_vm_counts(cluster_key,node,vm_count,recorded_at)
+			VALUES('alpha',$1,$2,$3)
+		`, node.name, node.vmCount, recordedAt); err != nil {
+			t.Fatalf("seed VM count for %s: %v", node.name, err)
+		}
+	}
+	type storageSeed struct {
+		key, identityNode, storageType string
+		shared                         bool
+		nodes, availableNodes          string
+		used, total                    int64
+	}
+	storages := []storageSeed{
+		{key: "local", identityNode: "pve-a", storageType: "zfs", nodes: `["pve-a"]`, availableNodes: `["pve-a"]`, used: 75 * gib, total: 100 * gib},
+		{key: "local", identityNode: "pve-b", storageType: "zfs", nodes: `["pve-b"]`, availableNodes: `[]`, used: 40 * gib, total: 100 * gib},
+		{key: "shared-nas", storageType: "nfs", shared: true, nodes: `["pve-a","pve-b"]`, availableNodes: `["pve-a"]`, used: 250 * gib, total: 1000 * gib},
+		{key: "raw-pve-b", identityNode: "pve-b", storageType: "dir", nodes: `["pve-b"]`, availableNodes: `[]`, used: 60 * gib, total: 100 * gib},
+	}
+	for _, storage := range storages {
+		for _, sample := range []struct {
+			at   time.Time
+			used int64
+		}{
+			{at: recordedAt.Add(-time.Hour), used: storage.used / 2},
+			{at: recordedAt, used: storage.used},
+		} {
+			if _, err := database.ExecContext(t.Context(), `
+				INSERT INTO cluster_storage_samples(
+					cluster_key,storage_key,identity_node,storage_type,shared,nodes_json,
+					available_nodes_json,used,total,recorded_at
+				) VALUES('alpha',$1,$2,$3,$4,$5,$6,$7,$8,$9)
+			`, storage.key, storage.identityNode, storage.storageType, storage.shared, storage.nodes,
+				storage.availableNodes, sample.used, storage.total, sample.at); err != nil {
+				t.Fatalf("seed cluster storage %s/%s at %s: %v", storage.key, storage.identityNode, sample.at, err)
+			}
+		}
+	}
+	if _, err := database.ExecContext(t.Context(), `
+		INSERT INTO cluster_overview_state(cluster_key,nodes_at,storage_at,vms_at)
+		VALUES('alpha',$1,$1,$1)
+	`, recordedAt); err != nil {
+		t.Fatalf("seed cluster overview state: %v", err)
+	}
 }
 
 func realBrowserBool(value bool) int {

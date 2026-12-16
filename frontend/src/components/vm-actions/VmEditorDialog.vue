@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { AlertCircle, RotateCw } from '@lucide/vue'
 import { ModalDialog } from '@/components/ui/dialog'
+import CreateCapacityPanel from './CreateCapacityPanel.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -18,6 +19,7 @@ import {
   patchVM,
 } from '@/lib/api'
 import { invalidateVmQueries, queryKeys } from '@/lib/query-client'
+import { useClusterOverview } from '@/composables/useClusterOverview'
 import { useSession } from '@/composables/useSession'
 import { pushToast, toastError } from '@/composables/useToast'
 import type {
@@ -99,6 +101,10 @@ const optionsQuery = useQuery({
   retry: false,
 })
 
+const overviewQuery = useClusterOverview(computed(() => open.value && isCreate.value))
+const overviewPending = computed(() => overviewQuery.isPending.value)
+const overviewError = computed(() => overviewQuery.error.value)
+
 const templatesQuery = useQuery({
   queryKey: computed(() => [...queryKeys.templates, clusterKey.value] as const),
   queryFn: () => listTemplates(clusterKey.value),
@@ -170,6 +176,7 @@ const keysLoaded = computed(() => (adminDataScope.value ? adminKeysQuery.isSucce
 const selectedCluster = computed<ClusterOption | null>(() =>
   clusters.value.find((cluster) => cluster.key === clusterKey.value) ?? null,
 )
+const selectedOverviewCluster = computed(() => overviewQuery.data.value?.clusters.find((cluster) => cluster.key === clusterKey.value) ?? null)
 const cpuOptions = computed<OptionItem[]>(() => selectedCluster.value?.cpu ?? [])
 const bridgeOptions = computed<NetworkOption[]>(() => selectedCluster.value?.network ?? [])
 const currentVmNode = computed(() => props.vm?.node || props.vm?.target_node || '')
@@ -1169,13 +1176,27 @@ async function submit(): Promise<void> {
       <section v-show="!isCreate || stage === 2" class="min-w-0 rounded-lg border border-border p-3.5 sm:p-4">
         <h3 data-stage-heading="2" tabindex="-1" class="text-xs font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40">2. 选择 CPU / 存储 / 模板</h3>
 
+        <CreateCapacityPanel
+          v-if="isCreate"
+          class="mt-3"
+          :cluster="selectedOverviewCluster"
+          :cpu="selectedCpu"
+          :storage="selectedStorage"
+          :storage-key="storageKey"
+          :cpu-cores="cpuCores"
+          :memory-gb="memoryGb"
+          :disk-gb="diskGb"
+          :loading="overviewPending"
+          :error="overviewError"
+        />
+
         <div class="mt-3 grid gap-1.5 rounded-lg border border-border bg-surface-subtle p-3 text-[11px] text-muted-foreground sm:grid-cols-2 xl:grid-cols-3">
           <span>配额主体 <span class="font-medium text-foreground">{{ quotaOwnerLabel }}</span></span>
           <span>CPU 核数 <span class="font-medium text-foreground">{{ cpuLimitLabel }}</span></span>
           <span>内存 GB <span class="font-medium text-foreground">{{ memoryLimitLabel }}</span></span>
           <span>磁盘 GB <span class="font-medium text-foreground">{{ diskLimitLabel }}</span></span>
           <span>VM 数量 <span class="font-medium text-foreground">{{ countLimitLabel }}</span></span>
-          <span>可用节点 <span class="font-medium text-foreground">{{ nodeLabel }}</span></span>
+          <span>配置节点 <span class="font-medium text-foreground">{{ nodeLabel }}</span></span>
           <span v-if="limits.exempt" class="sm:col-span-2 xl:col-span-3 text-warning">当前 VM 已超限，不计入目标 owner 配额。</span>
         </div>
 

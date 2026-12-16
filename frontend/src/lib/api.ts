@@ -1,6 +1,7 @@
 import { beginVMIntent, setVMAccount } from './vmIntent'
 import type {
   AdoptVmInput,
+  ClusterOverviewResponse,
   ConfigOptions,
   CreateVmInput,
   Items,
@@ -98,6 +99,7 @@ export const getMe = async () => {
   return me
 }
 export const getConfigOptions = () => api<ConfigOptions>('/api/config/options')
+export const getClusterOverview = () => api<ClusterOverviewResponse>('/api/cluster-overview')
 export const listVMs = () => api<Items<VM>>('/api/vms')
 export const getVM = (id: number) => api<VM>(`/api/vms/${id}`)
 export const createVM = (input: CreateVmInput) => api<VM>('/api/vms', { method: 'POST', body: input })

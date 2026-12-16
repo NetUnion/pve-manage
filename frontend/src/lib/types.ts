@@ -294,4 +294,53 @@ export interface MaintenanceTask {
   finished_at?: string | null
 }
 
+export interface NodeMetricPoint {
+  at: string
+  cpu_ratio: number | null
+  mem_ratio: number | null
+}
+
+export interface NodeOverview {
+  name: string
+  status: string
+  cpu_model: string | null
+  cpus: number | null
+  cpu_ratio: number | null
+  mem_used: number | null
+  mem_total: number | null
+  vm_count: number | null
+  allocated_cpu: number | null
+  allocated_mem: number | null
+  history: NodeMetricPoint[]
+}
+
+export interface StorageMetricPoint {
+  at: string
+  used_ratio: number | null
+}
+
+export interface StorageOverview {
+  key: string
+  name: string
+  type: string
+  shared: boolean
+  configured: boolean
+  nodes: string[]
+  available_nodes: string[]
+  used: number | null
+  total: number | null
+  history: StorageMetricPoint[]
+}
+
+export interface ClusterOverviewCluster {
+  key: string
+  name: string
+  nodes_at: string | null
+  storage_at: string | null
+  nodes: NodeOverview[]
+  storages: StorageOverview[]
+}
+
+export interface ClusterOverviewResponse { clusters: ClusterOverviewCluster[] }
+
 export interface Items<T> { items: T[] }

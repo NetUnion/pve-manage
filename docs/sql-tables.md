@@ -190,7 +190,7 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 - `delete_requested_at / delete_execute_after`：删除延迟窗口。
 - `managed`：是否被 Cloud Manage 接管。
 - `task_queue_paused`：任务队列是否暂停。
-- `metrics_json`：最近采集到的指标历史。
+- `metrics_json`：最近采集到的指标历史。每次采集以 PVE `month`（30 天）RRD 完整结果覆盖旧 JSON，不向历史追加，因此存储随该时间窗口滚动而不是无限增长。
 - `metrics_samples / metrics_cpu / metrics_memory / metrics_disk_io / metrics_network`：与历史在同一更新中写入的可空紧凑摘要，分别表示采样数及四项算术平均；空历史五列均为 `NULL`。列表优先读取摘要，尚未再次采集的旧记录由 PostgreSQL 从历史兼容聚合。
 
 主要索引：
@@ -232,7 +232,7 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 
 ## node_metrics
 
-节点静态负载采样表。
+旧版节点负载采样表（v5）。v20 新概览不查询旧表；原 inventory `nodes` step 仍复用新鲜的概览节点样本继续写入。迁移不复制或删除历史行，旧版本中由错误嵌套解析产生的全零行不会导入新概览历史。
 
 字段：
 
@@ -246,13 +246,32 @@ worker 从 PVE `template-pool` 扫描出来的模板记录。
 
 说明：
 
-- worker 会周期性采样节点负载。
-- 这些数据用于创建 VM 时的节点均衡。
+- 仅用于旧数据留存；创建 VM 的静态分配仍直接读取活动受管 VM 配置。
+- Worker 每小时删除可安全解析且早于 7 天截止时间的行；空时间或未知格式保留，不在迁移中清理。
+- 新页面和轻量采集使用下述 v20 表。
 
 主要索引：
 
 - `UNIQUE(cluster_key, node, recorded_at)`
 - `idx_node_metrics_cluster_node_recorded`
+
+## cluster_node_samples（v20）
+
+节点概览与历史，主键为 `(cluster_key, node, recorded_at)`。每次成功采集为 PVE 响应中的全部节点（包括未配置 CPU 类型的节点）与配置中的所有节点写入同一 `recorded_at` 快照；未在成功响应中出现的配置节点记为 `unknown`。CPU 型号同样针对该范围内实际在线的 PVE 节点（包括未配置节点），低频读取 `/nodes/{node}/status` 并缓存 10 分钟；未在线或缺报节点沿用已知缓存，无法取得型号时为 `NULL`。`status` 使用 PVE 节点状态。`cpu_model`、`cpus`、`cpu_ratio`、`mem_used`、`mem_total`、`recorded_at` 之外，`cluster_key` 和 `node` 用于配置关联。离线节点与缺失字段的可空数值保存为 `NULL`，不保存伪造零值；`mem_used`、`mem_total` 单位为 bytes。
+
+## cluster_node_vm_counts（v20）
+
+每集群、节点的最新 PVE QEMU 数量，主键为 `(cluster_key, node)`。每次成功的集群 VM 查询整体替换该集群配置节点、当前节点快照中的 PVE 节点及 QEMU 所在节点的计数，纳入范围但没有 QEMU 的节点记为零；失败时保留最后成功值。API 仅在 `vms_at` 与计数时间一致且距今不超过 3 分钟时返回值，单节点计数缺失或集群 VM 采样过期时为 `null`。字段为 `vm_count`、`recorded_at`，不包含 VM 名称、VMID、owner 或地址。Worker 每小时清理早于 7 天截止时间的计数，包括已无配置对应的集群残留。
+
+## cluster_storage_samples（v20）
+
+存储概览与历史，主键为 `(cluster_key, storage_key, identity_node, recorded_at)`。共享存储的 `identity_node` 为空且每集群一条；本地存储用节点名作为 `identity_node`。`storage_type`、`shared`、`nodes_json`、`available_nodes_json`、`used`、`total`、`recorded_at` 保存去重后的展示采样，容量单位 bytes，未知容量为 `NULL`。多节点返回的共享存储不会累加容量。
+
+## cluster_overview_state（v20）
+
+每集群最后成功采样时间。`nodes_at`、`storage_at`、`vms_at` 独立更新，采样失败不推进对应时间；只要查询成功，即使结果为空也更新时间。`cluster_key` 为主键。
+
+节点和存储样本保留 7 天，分别具有 `recorded_at` 清理索引。API 读取最近 24 小时并按 5 分钟桶降采样。活动集群的 state 保留过期时间用于标记陈旧采样；不在当前配置中的退役集群只有在三个时间全为空或全部早于 7 天截止时间时才删除 state，任一近期时间会保留整行。v20 迁移不修改、删除或复制 `node_metrics` 旧数据，运行期保留清理按上文执行。
 
 ## vm_tasks
 

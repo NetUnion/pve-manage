@@ -337,6 +337,61 @@ END $$;
 CREATE UNIQUE INDEX vms_active_cluster_host ON vms(cluster_key,vm_ip_host(ip)) WHERE deleted_at IS NULL;
 `,
 	},
+	{
+		Version: 20, Name: "cluster_overview_samples", SQL: `
+-- Keep the legacy node_metrics table untouched: its zero-filled rows came
+-- from parsing the nested node status response as flat fields.
+CREATE TABLE cluster_node_samples (
+    cluster_key TEXT NOT NULL,
+    node TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cpu_model TEXT,
+    cpus INTEGER,
+    cpu_ratio DOUBLE PRECISION,
+    mem_used BIGINT,
+    mem_total BIGINT,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (cluster_key, node, recorded_at),
+    CHECK (cpu_ratio IS NULL OR (cpu_ratio >= 0 AND cpu_ratio <= 1)),
+    CHECK (cpus IS NULL OR cpus >= 0),
+    CHECK (mem_used IS NULL OR mem_used >= 0),
+    CHECK (mem_total IS NULL OR mem_total >= 0)
+);
+CREATE INDEX cluster_node_samples_recorded_at ON cluster_node_samples(recorded_at);
+
+CREATE TABLE cluster_node_vm_counts (
+    cluster_key TEXT NOT NULL,
+    node TEXT NOT NULL,
+    vm_count INTEGER NOT NULL CHECK (vm_count >= 0),
+    recorded_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (cluster_key, node)
+);
+
+CREATE TABLE cluster_storage_samples (
+    cluster_key TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    identity_node TEXT NOT NULL DEFAULT '',
+    storage_type TEXT NOT NULL DEFAULT '',
+    shared BOOLEAN NOT NULL,
+    nodes_json TEXT NOT NULL DEFAULT '[]',
+    available_nodes_json TEXT NOT NULL DEFAULT '[]',
+    used BIGINT,
+    total BIGINT,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (cluster_key, storage_key, identity_node, recorded_at),
+    CHECK (used IS NULL OR used >= 0),
+    CHECK (total IS NULL OR total >= 0)
+);
+CREATE INDEX cluster_storage_samples_recorded_at ON cluster_storage_samples(recorded_at);
+
+CREATE TABLE cluster_overview_state (
+    cluster_key TEXT PRIMARY KEY,
+    nodes_at TIMESTAMPTZ,
+    storage_at TIMESTAMPTZ,
+    vms_at TIMESTAMPTZ
+);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

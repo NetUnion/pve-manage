@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/api/config/options", s.handleOptions)
+	r.Get("/api/cluster-overview", s.handleClusterOverview)
 	r.Get("/api/me", s.handleMe)
 	r.Get("/api/vms", s.handleListVMs)
 	r.Post("/api/vms", s.handleCreateVM)

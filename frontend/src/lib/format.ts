@@ -5,6 +5,19 @@ export function formatPercent(value?: number | null, digits = 1): string {
   return `${(value * 100).toFixed(digits)}%`
 }
 
+export function formatBytes(value?: number | null): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let current = Math.max(0, value)
+  let unit = 0
+  while (current >= 1024 && unit < units.length - 1) {
+    current /= 1024
+    unit++
+  }
+  const digits = unit === 0 || current >= 100 ? 0 : current >= 10 ? 1 : 2
+  return `${Number(current.toFixed(digits))} ${units[unit]}`
+}
+
 export function formatRate(value?: number | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
   const units = ['B/s', 'KiB/s', 'MiB/s', 'GiB/s']

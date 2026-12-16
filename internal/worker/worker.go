@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NetUnion/pve-manage/internal/config"
@@ -36,12 +37,15 @@ type deletionClient interface {
 }
 
 type Worker struct {
-	leader   *leaderSession
-	logger   *slog.Logger
-	db       *sql.DB
-	config   *config.App
-	pve      *pve.Client
-	deletion deletionClient
+	leader             *leaderSession
+	logger             *slog.Logger
+	db                 *sql.DB
+	config             *config.App
+	pve                *pve.Client
+	deletion           deletionClient
+	overviewNodesMu    sync.Mutex
+	overviewHardwareMu sync.Mutex
+	overviewHardware   map[string]cachedNodeHardware
 }
 
 const (
@@ -142,6 +146,17 @@ func New(logger *slog.Logger, db *sql.DB, cfg *config.App, pveClient *pve.Client
 	}
 }
 
+func (w *Worker) forLeader(leader *leaderSession) *Worker {
+	return &Worker{
+		leader:   leader,
+		logger:   w.logger,
+		db:       w.db,
+		config:   w.config,
+		pve:      w.pve,
+		deletion: w.deletion,
+	}
+}
+
 func (w *Worker) Run(ctx context.Context) error {
 	conn, err := w.acquireLeadership(ctx)
 	if err != nil {
@@ -150,9 +165,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer discardLeader(conn)
 	// Keep all queue ownership transitions on the session holding the lock.
 	// A disconnected worker cannot finalize a task claimed by its replacement.
-	active := *w
-	active.leader = conn
-	w = &active
+	w = w.forLeader(conn)
 	ctx, stopLeader := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go monitorLeader(ctx, conn, stopLeader, done)
@@ -170,13 +183,24 @@ func (w *Worker) Run(ctx context.Context) error {
 
 	// Each queue runs serially under the same leader. A slow PVE inventory
 	// request must not delay power commands or reset an active VM claim.
+	overviewReady := make(chan struct{})
+	overviewDone := make(chan struct{})
+	go func() {
+		defer close(overviewDone)
+		w.runClusterOverview(ctx, overviewReady)
+	}()
 	maintenanceDone := make(chan struct{})
 	go func() {
 		defer close(maintenanceDone)
-		w.runQueue(ctx, "maintenance", w.syncMaintenance)
+		select {
+		case <-overviewReady:
+			w.runQueue(ctx, "maintenance", w.syncMaintenance)
+		case <-ctx.Done():
+		}
 	}()
 	w.runQueue(ctx, "vm", w.syncOnce)
 	<-maintenanceDone
+	<-overviewDone
 	w.logger.Info("worker stopped")
 	return ctx.Err()
 }
@@ -1579,28 +1603,6 @@ func (w *Worker) removeBackups(ctx context.Context, vm vmRow, node string) error
 	return nil
 }
 
-func (w *Worker) syncNodeMetrics(ctx context.Context) error {
-	now := timestamp()
-	var errs []error
-	for clusterKey, cluster := range w.config.Root.Cluster {
-		nodes := clusterNodes(cluster)
-		if len(nodes) == 0 {
-			continue
-		}
-		for _, node := range nodes {
-			status, err := w.pve.GetNodeStatus(ctx, clusterKey, node)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("cluster %s node %s: %w", clusterKey, node, err))
-				continue
-			}
-			if err := w.recordNodeMetric(ctx, clusterKey, node, status, now); err != nil {
-				errs = append(errs, fmt.Errorf("cluster %s node %s: %w", clusterKey, node, err))
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
 func (w *Worker) syncVMMetrics(ctx context.Context) error {
 	rows, err := w.db.QueryContext(ctx, `
 		SELECT id, cluster_key, vmid, node
@@ -1752,30 +1754,6 @@ func uniqueStrings(values []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func nodeCPUPercent(status pve.NodeStatus) float64 {
-	if status.MaxCPU <= 0 {
-		return 0
-	}
-	return status.CPU * 100
-}
-
-func nodeMemRatio(status pve.NodeStatus) float64 {
-	if status.MaxMem <= 0 {
-		return 0
-	}
-	return float64(status.Mem) / float64(status.MaxMem)
-}
-
-func (w *Worker) recordNodeMetric(ctx context.Context, clusterKey, node string, status pve.NodeStatus, now string) error {
-	cpuRatio := nodeCPUPercent(status) / 100.0
-	memRatio := nodeMemRatio(status)
-	_, err := w.db.ExecContext(ctx, `
-		INSERT INTO node_metrics(cluster_key, node, cpu_ratio, mem_ratio, recorded_at, created_at)
-		VALUES($1,$2,$3,$4,$5,$6)
-	`, clusterKey, node, cpuRatio, memRatio, now, now)
-	return err
 }
 
 func (w *Worker) loadSecurityGroupConfig(ctx context.Context, owner, name string) (securityGroupConfig, error) {

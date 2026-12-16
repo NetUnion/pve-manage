@@ -23,6 +23,7 @@ const router = createRouter({
       component: AppShell,
       children: [
         { path: '', redirect: () => consumePostLoginRedirect() },
+        { path: 'clusters', name: 'cluster-overview', component: () => import('@/views/ClusterOverviewView.vue'), meta: { title: '集群概览', section: '工作区' } },
         { path: 'vms', name: 'vms', component: () => import('@/views/VmListView.vue'), meta: { title: '虚拟机', section: '工作区' } },
         { path: 'vms/:id', name: 'vm-detail', component: () => import('@/views/VmDetailView.vue'), meta: { title: '虚拟机详情', section: '工作区' } },
         { path: 'security-groups', name: 'security-groups', component: () => import('@/views/SecurityGroupsView.vue'), meta: { title: '安全组', section: '工作区' } },

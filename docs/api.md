@@ -94,6 +94,59 @@ OIDC 回调入口。登录完成后写入会话并返回前端。
 - `clusters[].storage[]`：存储类型与磁盘上限。
 - `clusters[].network[]`：bridge、UESTC、IPv4/IPv6、ipfilter 等信息。
 
+### `GET /api/cluster-overview`
+
+返回所有配置集群的节点、存储和 24 小时趋势。响应没有额外的 `data` 或 `items` 包裹层，未采样集群也保留空数组。所有时间均为 RFC3339；最后成功采样时间未知时为 `null`。容量字段单位均为 bytes，ratio 为 0 到 1。离线或上游缺失的数值为 `null`，不会用零值代替。
+
+```json
+{
+  "clusters": [
+    {
+      "key": "netunion_sg2",
+      "name": "NetUnion Server Group 2",
+      "nodes_at": "2026-12-16T01:02:03Z",
+      "storage_at": "2026-12-16T01:02:03Z",
+      "nodes": [
+        {
+          "name": "pve11",
+          "status": "online",
+          "cpu_model": "Intel Xeon",
+          "cpus": 32,
+          "cpu_ratio": 0.1,
+          "mem_used": 100,
+          "mem_total": 200,
+          "vm_count": 12,
+          "allocated_cpu": 48,
+          "allocated_mem": 322122547200,
+          "history": [{"at": "2026-12-16T01:00:00Z", "cpu_ratio": 0.1, "mem_ratio": 0.5}]
+        }
+      ],
+      "storages": [
+        {
+          "key": "nas-zfs",
+          "name": "远程高容量",
+          "type": "zfs",
+          "shared": true,
+          "configured": true,
+          "nodes": ["pve11", "pve12"],
+          "available_nodes": ["pve11"],
+          "used": 100,
+          "total": 200,
+          "history": [{"at": "2026-12-16T01:00:00Z", "used_ratio": 0.5}]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `nodes_at`、`storage_at` 分别是对应集群最后一次成功采样时间；前端可分别按 90 秒、180 秒判定过期。
+- `allocated_cpu`、`allocated_mem` 与创建 VM 的静态分配口径一致，只计活动受管 VM；`allocated_mem` 由 GiB 配置换算成 bytes。`vm_count` 是 PVE 返回的 QEMU 总数（含非平台接管对象），与平台 VM 列表权限无关，但不返回任何 VM 身份或归属。只有节点计数与集群最新 `vms_at` 对齐，且该时间距今不超过 3 分钟时才返回 `vm_count`；单节点计数缺失或集群 VM 采样过期时为 `null`，不会以零值代替。
+- `clusters[].nodes` 包含对应配置集群最新成功 `nodes_at` 快照中的全部 PVE 节点，并保留此次缺报的配置节点（`status: "unknown"`）。未配置到任何 CPU 类型的 PVE 节点仅用于概览，不代表可以创建 VM；创建节点选择仍受 CPU 配置约束。`nodes` 是存储受配置约束的可见节点范围，`available_nodes` 是其中当前可用的子集。共享存储每集群一条，本地存储每节点一条，同 key 可由 `nodes` 区分。
+- 普通用户只收到配置内存储；管理员还会收到 `configured: false` 的未配置存储。
+- `history` 仅含最近 24 小时，按 5 分钟桶取最新样本；无历史返回 `[]`。
+- 接口只读 PostgreSQL 中的采集结果，不会请求 PVE，也不会返回 PVE 地址、token、VM 明细、owner 或上游错误。
+
 ### `GET /api/me`
 
 返回当前登录用户的信息、配额和已用资源。

@@ -1,5 +1,5 @@
 import type { Page, Route } from '@playwright/test'
-import type { AdminVMTask, MaintenanceTask, Me, SecurityGroup, SSHKey, Template, VM, VMTask } from '../src/lib/types'
+import type { AdminVMTask, ClusterOverviewResponse, MaintenanceTask, Me, SecurityGroup, SSHKey, Template, VM, VMTask } from '../src/lib/types'
 
 function vm(overrides: Partial<VM> & Pick<VM, 'id' | 'vmid' | 'vmname' | 'owner_username'>): VM {
   return {
@@ -13,6 +13,68 @@ function vm(overrides: Partial<VM> & Pick<VM, 'id' | 'vmid' | 'vmname' | 'owner_
   }
 }
 
+const GiB = 1024 ** 3
+const TiB = 1024 ** 4
+
+function nodeHistory(end: number, phase = 0) {
+  return Array.from({ length: 49 }, (_, index) => ({
+    at: new Date(end - (48 - index) * 30 * 60_000).toISOString(),
+    cpu_ratio: Math.max(0.03, Math.min(0.95, 0.25 + Math.sin((index + phase) / 4) * 0.16 + index / 300)),
+    mem_ratio: Math.max(0.05, Math.min(0.97, 0.5 + Math.cos((index + phase) / 6) * 0.18)),
+  }))
+}
+
+function storageHistory(end: number, phase = 0) {
+  return Array.from({ length: 49 }, (_, index) => ({
+    at: new Date(end - (48 - index) * 30 * 60_000).toISOString(),
+    used_ratio: Math.max(0.05, Math.min(0.97, 0.4 + Math.sin((index + phase) / 8) * 0.08 + index / 220)),
+  }))
+}
+
+export function createClusterOverview(admin = true): ClusterOverviewResponse {
+  const end = Date.now()
+  const freshNodes = new Date(end - 20_000).toISOString()
+  const freshStorage = new Date(end - 35_000).toISOString()
+  return {
+    clusters: [{
+      key: 'alpha', name: 'Alpha Cluster', nodes_at: freshNodes, storage_at: freshStorage,
+      nodes: [{
+        name: 'pve1', status: 'online', cpu_model: 'Intel Xeon E-2388G', cpus: 16, cpu_ratio: 0.25,
+        mem_used: 48 * GiB, mem_total: 128 * GiB, vm_count: 8, allocated_cpu: 10, allocated_mem: 64 * GiB,
+        history: nodeHistory(end),
+      }, {
+        name: 'pve2', status: 'offline', cpu_model: 'AMD EPYC 7443', cpus: 16, cpu_ratio: null,
+        mem_used: null, mem_total: 128 * GiB, vm_count: 2, allocated_cpu: 8, allocated_mem: 32 * GiB,
+        history: [],
+      }],
+      storages: [{
+        key: 'local', name: 'Local SSD · pve1', type: 'zfs', shared: false, configured: true,
+        nodes: ['pve1'], available_nodes: ['pve1'], used: 400 * GiB, total: 1000 * GiB, history: storageHistory(end),
+      }, {
+        key: 'local', name: 'Local SSD · pve2', type: 'zfs', shared: false, configured: true,
+        nodes: ['pve2'], available_nodes: [], used: 600 * GiB, total: 1000 * GiB, history: storageHistory(end, 3),
+      }, {
+        key: 'shared-nas', name: 'Remote High Capacity', type: 'nfs', shared: true, configured: true,
+        nodes: ['pve1', 'pve2'], available_nodes: ['pve1'], used: 6 * TiB, total: 10 * TiB, history: storageHistory(end, 5),
+      }, ...(admin ? [{
+        key: 'raw-pve2', name: 'PVE Unclassified', type: 'dir', shared: false, configured: false,
+        nodes: ['pve2'], available_nodes: [], used: 100 * GiB, total: 500 * GiB, history: storageHistory(end, 7),
+      }] : [])],
+    }, {
+      key: 'beta', name: 'Beta Compute Lab', nodes_at: new Date(end - 121_000).toISOString(), storage_at: null,
+      nodes: [{
+        name: 'pve3', status: 'online', cpu_model: 'AMD EPYC 9654', cpus: 64, cpu_ratio: 0.62,
+        mem_used: 320 * GiB, mem_total: 512 * GiB, vm_count: 5, allocated_cpu: 48, allocated_mem: 384 * GiB,
+        history: nodeHistory(end, 9),
+      }],
+      storages: [{
+        key: 'beta-shared', name: 'Lab Ceph', type: 'rbd', shared: true, configured: true,
+        nodes: ['pve3'], available_nodes: ['pve3'], used: null, total: null, history: [],
+      }],
+    }],
+  }
+}
+
 const primaryVm = () => vm({ id: 1, vmid: 1001, vmname: 'alice-web', owner_username: 'alice', ip: '10.0.0.11/24' })
 const sharedVm = () => vm({ id: 2, vmid: 1002, vmname: 'bob-shared', owner_username: 'bob', ip: '10.0.0.12/24', shared_usernames: ['alice'], real_status: { power: 'stopped' }, sync_state: 'failed', sync_error: 'worker unavailable' })
 const unmanagedVm = () => vm({ id: 3, vmid: 1003, vmname: 'discovered-node', owner_username: '', ip: '10.0.0.13/24', managed: false, sync_state: 'unmanaged', config: {}, metrics: null })
@@ -20,6 +82,7 @@ const unmanagedVm = () => vm({ id: 3, vmid: 1003, vmname: 'discovered-node', own
 export interface ApiFixtureState {
   authenticated: boolean
   me: Me
+  clusterOverview: ClusterOverviewResponse
   vms: VM[]
   securityGroups: SecurityGroup[]
   sshKeys: SSHKey[]
@@ -39,6 +102,7 @@ export function createApiFixture(admin = true): ApiFixtureState {
       quota: { number: 10, cpu: 16, memory: 64, storage: 500, security_group: 5, uestc: 'choose' },
       usage: { count: 1, cpu: 2, memory: 4, storage: 40, security_group: 1 },
     },
+    clusterOverview: createClusterOverview(admin),
     vms: [primaryVm(), sharedVm(), unmanagedVm()],
     securityGroups: [{
       id: 1, owner_username: 'alice', name: 'default-sg', policy_in: 'accept', policy_out: 'accept',
@@ -106,11 +170,23 @@ export async function installApiFixture(page: Page, state = createApiFixture()) 
     if (state.failPaths.includes(path)) return json({ error: `isolated failure: ${path}` }, 500)
 
     if (path === '/api/me') return json(state.me)
+    if (path === '/api/cluster-overview') return json(state.clusterOverview)
     if (path === '/api/config/options') {
       return json({ clusters: [{ key: 'alpha', name: 'Alpha Cluster', limit: 100, start_vmid: 1000,
-        cpu: [{ key: 'small', name: 'Shared vCPU', limit: 8, memory_limit: 32, node: ['pve1'] }],
-        storage: [{ key: 'local', name: 'Local SSD', limit: 500 }],
+        cpu: [
+          { key: 'small', name: 'Shared vCPU', limit: 8, memory_limit: 32, node: ['pve1'] },
+          { key: 'balanced', name: 'Balanced vCPU', limit: 16, memory_limit: 128, node: ['pve1', 'pve2'] },
+        ],
+        storage: [
+          { key: 'local', name: 'Local SSD', limit: 500 },
+          { key: 'shared-nas', name: 'Remote High Capacity', limit: 20000, node: ['pve1', 'pve2'] },
+        ],
         network: [{ key: 'vmbr0', uestc: 'choose', ipv4: { type: 'static', start_ip: '10.0.0.10', cidr: 24, gateway: '10.0.0.1' }, ipv6: { type: 'slaac' }, ipfilter: [] }],
+      }, {
+        key: 'beta', name: 'Beta Compute Lab', limit: 100, start_vmid: 2000,
+        cpu: [{ key: 'lab', name: 'Lab vCPU', limit: 32, memory_limit: 128, node: ['pve3'] }],
+        storage: [{ key: 'beta-shared', name: 'Lab Ceph', limit: 20000, node: ['pve3'] }],
+        network: [{ key: 'vmbr1', uestc: 'choose', ipv4: { type: 'static', start_ip: '10.20.0.10', cidr: 24, gateway: '10.20.0.1' }, ipv6: { type: 'slaac' }, ipfilter: [] }],
       }] })
     }
     if (path === '/api/vms' && method === 'GET') {

@@ -3,7 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -36,8 +39,77 @@ func TestInventoryPreservesAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var success, failure int
-	if err := w.db.QueryRow(`SELECT count(*) FILTER (WHERE status='done' AND payload_json::jsonb->'steps'->>'metrics'='done'),count(*) FILTER (WHERE status='failed' AND payload_json::jsonb->>'requested_by'='admin') FROM maintenance_tasks`).Scan(&success, &failure); err != nil || success != 1 || failure != 1 {
+	if err := w.db.QueryRow(`SELECT count(*) FILTER (WHERE status='done' AND payload_json::jsonb->'steps'->>'metrics'='done' AND payload_json::jsonb->'steps'->>'nodes'='done'),count(*) FILTER (WHERE status='failed' AND payload_json::jsonb->>'requested_by'='admin') FROM maintenance_tasks`).Scan(&success, &failure); err != nil || success != 1 || failure != 1 {
 		t.Fatal(err, success, failure)
+	}
+}
+
+func TestWorkerInitialInventoryWaitsForNodeSample(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api2/json/cluster/resources":
+			if r.URL.Query().Get("type") == "node" {
+				time.Sleep(100 * time.Millisecond)
+				_, _ = io.WriteString(w, `{"data":[{"node":"pve1","status":"online","cpu":0.25,"maxcpu":4,"mem":50,"maxmem":100}]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":[]}`)
+		case "/api2/json/nodes/pve1/status":
+			_, _ = io.WriteString(w, `{"data":{"cpuinfo":{"model":"Test CPU"}}}`)
+		case "/api2/json/pools/template-pool":
+			_, _ = io.WriteString(w, `{"data":{"poolid":"template-pool","members":[]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := &config.App{
+		Root: config.Root{Cluster: map[string]config.Cluster{
+			"lab": {CPU: map[string]config.CPUClass{"any": {Node: []string{"pve1"}}}},
+		}},
+		Tokens: config.TokenFile{Cluster: map[string]config.ClusterToken{
+			"lab": {Site: server.URL, Token: "root@pam!test=secret"},
+		}},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	worker := New(logger, testutil.OpenIsolatedPostgreSQL(t), cfg, pve.NewClient(logger, cfg.Tokens))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Worker.Run returned %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("Worker.Run did not stop")
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var nodesStep string
+		if err := worker.db.QueryRowContext(ctx, `
+			SELECT COALESCE((
+				SELECT payload_json::jsonb->'steps'->>'nodes' FROM maintenance_tasks
+				WHERE status IN ('done','failed') ORDER BY id DESC LIMIT 1
+			),'')
+		`).Scan(&nodesStep); err != nil {
+			t.Fatal(err)
+		}
+		if nodesStep == "done" {
+			return
+		}
+		if nodesStep != "" {
+			t.Fatalf("initial inventory nodes step = %q before the first node snapshot", nodesStep)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial inventory did not finish after the first node snapshot")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

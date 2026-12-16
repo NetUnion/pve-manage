@@ -43,6 +43,36 @@ func migrateThrough(t *testing.T, database *sql.DB, version int) {
 		}
 	}
 }
+func TestClusterOverviewMigrationPreservesLegacyHistory(t *testing.T) {
+	database := openMigrationTestDatabase(t)
+	migrateThrough(t, database, 19)
+	if _, err := database.Exec(`
+		INSERT INTO node_metrics(cluster_key,node,cpu_ratio,mem_ratio,recorded_at,created_at)
+		VALUES
+			('lab','pve1',0,0,'2026-11-01T00:00:00Z','2026-11-01T00:00:00Z'),
+			('lab','pve2',0.25,0.5,'2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(t.Context(), database); err != nil {
+		t.Fatal(err)
+	}
+	var intact bool
+	if err := database.QueryRow(`
+		SELECT
+			(SELECT max(version)=20 FROM schema_migrations)
+			AND (SELECT count(*)=2
+				AND count(*) FILTER(WHERE cpu_ratio=0 AND mem_ratio=0)=1
+				AND count(*) FILTER(WHERE cpu_ratio=0.25 AND mem_ratio=0.5)=1
+				FROM node_metrics)
+			AND (SELECT count(*)=0 FROM cluster_node_samples)
+			AND (SELECT count(*)=0 FROM cluster_storage_samples)
+			AND to_regclass('cluster_overview_state') IS NOT NULL
+	`).Scan(&intact); err != nil || !intact {
+		t.Fatalf("v20 did not preserve and isolate legacy history: %v", err)
+	}
+}
+
 func TestDuplicateAddressesRollBackMigration(t *testing.T) {
 	database := openMigrationTestDatabase(t)
 	migrateThrough(t, database, 18)

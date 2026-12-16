@@ -1,9 +1,11 @@
 import { test, expect, type Page } from '@playwright/test'
+import type { ClusterOverviewResponse } from '../src/lib/types'
 
 const appURL = process.env.E2E_BASE_URL ?? ''
 const oidcURL = process.env.E2E_REAL_OIDC_URL ?? ''
 const expiryAppURL = process.env.E2E_REAL_EXPIRY_BASE_URL ?? ''
 const cookieName = process.env.E2E_REAL_COOKIE_NAME ?? ''
+const GiB = 1024 ** 3
 
 test.skip(!appURL || !oidcURL || !expiryAppURL, 'run through scripts/run-browser-integration.sh')
 
@@ -45,6 +47,96 @@ async function openQuotaDialog(page: Page, vmName: string) {
   await expect(dialog.getByRole('checkbox', { name: /不计入 owner 配额/ })).toBeChecked()
   return { row, dialog }
 }
+
+test('普通用户可查看集群概览并在创建 VM 时看到真实容量提示', async ({ page }) => {
+  const errors = observeRealTraffic(page)
+  let createSubmissions = 0
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/vms') createSubmissions++
+  })
+
+  await loginDeepLink(page, '/clusters', 'creator')
+  await expect(page).toHaveURL(/\/clusters$/)
+  await expect(page.getByRole('heading', { name: '集群概览', exact: true })).toBeVisible()
+
+  const response = await page.request.get(`${appURL}/api/cluster-overview`)
+  expect(response.status()).toBe(200)
+  const overview = await response.json() as ClusterOverviewResponse
+  expect(Object.keys(overview)).toEqual(['clusters'])
+  expect(overview.clusters).toHaveLength(1)
+  const cluster = overview.clusters[0]!
+  expect(cluster.key).toBe('alpha')
+  expect(cluster.name).toBe('Browser Integration Alpha')
+  expect(cluster.nodes_at).toEqual(expect.any(String))
+  expect(cluster.storage_at).toEqual(expect.any(String))
+  expect(cluster.nodes).toEqual([
+    expect.objectContaining({
+      name: 'pve-a', status: 'online', cpu_model: 'Browser Integration CPU', cpus: 32, cpu_ratio: 0.25,
+      mem_used: 32 * GiB, mem_total: 128 * GiB, vm_count: 12, allocated_cpu: 7, allocated_mem: 12 * GiB,
+    }),
+    expect.objectContaining({
+      name: 'pve-b', status: 'offline', cpu_model: 'Browser Integration CPU', cpus: 32, cpu_ratio: 0,
+      mem_used: 0, mem_total: 128 * GiB, vm_count: 4, allocated_cpu: 0, allocated_mem: 0,
+    }),
+  ])
+  expect(cluster.nodes.every((node) => node.history.length === 2)).toBe(true)
+  expect(cluster.storages).toEqual([
+    expect.objectContaining({ key: 'local', name: 'Local', type: 'zfs', shared: false, configured: true, nodes: ['pve-a'], available_nodes: ['pve-a'], used: 75 * GiB, total: 100 * GiB }),
+    expect.objectContaining({ key: 'local', name: 'Local', type: 'zfs', shared: false, configured: true, nodes: ['pve-b'], available_nodes: [], used: 40 * GiB, total: 100 * GiB }),
+    expect.objectContaining({ key: 'shared-nas', name: 'Integration NAS', type: 'nfs', shared: true, configured: true, nodes: ['pve-a', 'pve-b'], available_nodes: ['pve-a'], used: 250 * GiB, total: 1000 * GiB }),
+  ])
+  expect(cluster.storages.every((storage) => storage.history.length === 2)).toBe(true)
+  expect(cluster.storages.some((storage) => !storage.configured || storage.key === 'raw-pve-b')).toBe(false)
+
+  const clusterRegion = page.locator('[aria-labelledby="cluster-alpha"]')
+  await expect(clusterRegion.getByRole('heading', { name: 'Browser Integration Alpha', exact: true })).toBeVisible()
+  await expect(clusterRegion.getByRole('article', { name: 'pve-a 主机资源', exact: true })).toContainText('Browser Integration CPU')
+  await expect(clusterRegion.locator('[data-storage-key="local"][data-storage-shared="false"]')).toHaveCount(2)
+  await expect(clusterRegion.locator('[data-storage-key="local"]').filter({ hasText: 'pve-a' })).toContainText('75 GiB / 100 GiB')
+  await expect(clusterRegion.locator('[data-storage-key="shared-nas"][data-storage-shared="true"]')).toHaveCount(1)
+  await expect(clusterRegion.locator('[data-storage-key="shared-nas"]')).toContainText('Integration NAS')
+  await expect(clusterRegion.locator('[data-storage-key="raw-pve-b"]')).toHaveCount(0)
+
+  await page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('link', { name: '虚拟机', exact: true }).click()
+  await expect(page).toHaveURL(/\/vms$/)
+  await page.getByLabel('新建虚拟机', { exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建 VM', exact: true })
+  await expect(dialog.getByRole('combobox', { name: 'Cluster', exact: true })).toHaveValue('alpha')
+  const next = dialog.getByRole('button', { name: '下一步', exact: true })
+  await expect(next).toBeEnabled()
+  await next.click()
+
+  await dialog.getByLabel('名称', { exact: true }).fill('capacity-preview')
+  await dialog.getByRole('combobox', { name: 'Template', exact: true }).selectOption('9001')
+  await dialog.getByRole('combobox', { name: 'CPU Type', exact: true }).selectOption('standard')
+  await dialog.getByLabel('CPU 核数', { exact: true }).fill('2')
+  await dialog.getByLabel('Memory GB', { exact: true }).fill('2')
+  await dialog.getByRole('combobox', { name: 'Storage Type', exact: true }).selectOption('local')
+  await dialog.getByLabel('Disk GB', { exact: true }).fill('30')
+
+  const capacity = dialog.getByTestId('create-capacity')
+  await expect(capacity).toContainText('pve-a')
+  await expect(capacity).toContainText('pve-b')
+  await expect(capacity).toContainText(/25\s*核/)
+  await expect(capacity).toContainText(/116\s*GiB/)
+  await expect(capacity).toContainText(/25\s*GiB/)
+  await expect(capacity).toContainText('参考余量不足')
+  await expect(capacity).toContainText(/30\s*GB/)
+  await expect(capacity).toContainText('仍可提交')
+  await expect(next).toBeEnabled()
+  await next.click()
+
+  await expect(dialog.locator('[data-stage-heading="3"]')).toBeVisible()
+  await dialog.getByRole('combobox', { name: 'Network', exact: true }).selectOption('vmbr0')
+  await dialog.getByRole('combobox', { name: 'Security Group', exact: true }).selectOption('default-sg')
+  await expect(next).toBeEnabled()
+  await next.click()
+
+  await expect(dialog.locator('[data-stage-heading="4"]')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '保存', exact: true })).toBeEnabled()
+  expect(createSubmissions).toBe(0)
+  expect(errors).toEqual([])
+})
 
 test('管理员可查看已完成的 VM 任务并提交全局巡检', async ({ page }) => {
   await loginDeepLink(page, '/admin/vm-tasks', 'admin-user', true)

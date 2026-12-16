@@ -70,11 +70,19 @@ type Storage struct {
 }
 
 type NodeStatus struct {
-	Status string  `json:"status"`
-	CPU    float64 `json:"cpu"`
-	MaxCPU int     `json:"maxcpu"`
-	Mem    int64   `json:"mem"`
-	MaxMem int64   `json:"maxmem"`
+	Status  string  `json:"status"`
+	CPU     float64 `json:"cpu"`
+	MaxCPU  int     `json:"maxcpu"`
+	Mem     int64   `json:"mem"`
+	MaxMem  int64   `json:"maxmem"`
+	CPUInfo struct {
+		Model string `json:"model"`
+		CPUs  int    `json:"cpus"`
+	} `json:"cpuinfo"`
+	Memory struct {
+		Used  int64 `json:"used"`
+		Total int64 `json:"total"`
+	} `json:"memory"`
 }
 
 type VMRRDPoint struct {

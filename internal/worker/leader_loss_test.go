@@ -66,8 +66,7 @@ func TestRunLosesLeaderWhileDeleting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer discardLeader(conn)
-	replacement := *w
-	replacement.leader = conn
+	replacement := w.forLeader(conn)
 	if _, _, err := replacement.recoverAbandonedRunningTasks(ctx); err != nil {
 		t.Fatal(err)
 	}

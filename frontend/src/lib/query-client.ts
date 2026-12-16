@@ -6,6 +6,7 @@ export const queryKeys = {
   vmDetails: ['vm-detail'] as const,
   vm: (id: number) => ['vm-detail', id] as const,
   options: ['config-options'] as const,
+  clusterOverview: ['cluster-overview'] as const,
   securityGroups: ['security-groups'] as const,
   sshKeys: ['ssh-keys'] as const,
   templates: ['templates'] as const,
