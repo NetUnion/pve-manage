@@ -160,6 +160,88 @@ func TestClusterOverviewContractPermissionsAndHistory(t *testing.T) {
 	}
 }
 
+func TestClusterOverviewHistoryRanges(t *testing.T) {
+	database := testutil.OpenIsolatedPostgreSQL(t)
+	if _, err := database.Exec(`
+		INSERT INTO users(username,email,name,groups_json,is_active,is_admin,created_at,updated_at)
+		VALUES('admin','admin@example.test','Admin','[]',1,1,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := newContractHandlerWithConfig(t, database, func(cfg *config.App) {
+		cfg.Root.Cluster = map[string]config.Cluster{
+			"lab": {
+				Name: "Lab", Limit: 100, StartVMID: 100,
+				CPU:     map[string]config.CPUClass{"any": {Node: []string{"pve1"}}},
+				Storage: map[string]config.StorageClass{"local": {Name: "Local"}},
+			},
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := database.Exec(`INSERT INTO cluster_overview_state(cluster_key,nodes_at,storage_at) VALUES('lab',$1,$1)`, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{0, 30 * time.Minute, 2 * time.Hour, 48 * time.Hour, 8 * 24 * time.Hour} {
+		at := now.Add(-age)
+		if _, err := database.Exec(`
+			INSERT INTO cluster_node_samples(cluster_key,node,status,cpu_model,cpus,cpu_ratio,mem_used,mem_total,recorded_at)
+			VALUES('lab','pve1','online','Intel Xeon',8,0.25,1024,4096,$1)
+		`, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.Exec(`
+			INSERT INTO cluster_storage_samples(cluster_key,storage_key,identity_node,storage_type,shared,nodes_json,available_nodes_json,used,total,recorded_at)
+			VALUES('lab','local','pve1','zfspool',false,'["pve1"]','["pve1"]',100,200,$1)
+		`, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fixture := &contractFixture{t: t, db: database, handler: handler}
+	for _, test := range []struct {
+		name       string
+		path       string
+		rangeValue string
+		window     time.Duration
+		bucket     string
+		historyLen int
+	}{
+		{name: "default", path: "/api/cluster-overview", rangeValue: "", window: 24 * time.Hour, bucket: clusterOverviewFineBucket, historyLen: 3},
+		{name: "1h", path: "/api/cluster-overview?range=1h", rangeValue: "1h", window: time.Hour, bucket: clusterOverviewMinuteBucket, historyLen: 2},
+		{name: "6h", path: "/api/cluster-overview?range=6h", rangeValue: "6h", window: 6 * time.Hour, bucket: clusterOverviewFineBucket, historyLen: 3},
+		{name: "24h", path: "/api/cluster-overview?range=24h", rangeValue: "24h", window: 24 * time.Hour, bucket: clusterOverviewFineBucket, historyLen: 3},
+		{name: "7d", path: "/api/cluster-overview?range=7d", rangeValue: "7d", window: 7 * 24 * time.Hour, bucket: clusterOverviewWideBucket, historyLen: 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window, bucket, ok := clusterOverviewRange(test.rangeValue)
+			if !ok || window != test.window || bucket != test.bucket {
+				t.Fatalf("range %q = (%v, %q, %v), want (%v, %q, true)", test.rangeValue, window, bucket, ok, test.window, test.bucket)
+			}
+			record := fixture.request(http.MethodGet, test.path, "admin")
+			contractRequireStatus(t, record, http.StatusOK)
+			var response clusterOverviewResponse
+			if err := json.Unmarshal(record.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			lab := overviewTestCluster(t, response, "lab")
+			node := overviewTestNode(t, lab, "pve1")
+			storage := overviewTestStorage(t, lab.Storages, "local", "pve1")
+			if len(node.History) != test.historyLen || len(storage.History) != test.historyLen {
+				t.Fatalf("history lengths = node %d, storage %d; want %d", len(node.History), len(storage.History), test.historyLen)
+			}
+		})
+	}
+
+	invalid := fixture.request(http.MethodGet, "/api/cluster-overview?range=5m", "admin")
+	contractRequireStatus(t, invalid, http.StatusBadRequest)
+	if !strings.Contains(invalid.Body.String(), `"error":"invalid range"`) {
+		t.Fatalf("invalid range body = %s", invalid.Body.String())
+	}
+}
+
 func TestClusterOverviewUsesExactSnapshotsAndExpiresVMCounts(t *testing.T) {
 	database := testutil.OpenIsolatedPostgreSQL(t)
 	if _, err := database.Exec(`

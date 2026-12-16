@@ -2,6 +2,7 @@ export type SyncState = 'synced' | 'pending' | 'syncing' | 'failed' | 'deleting'
 export type PowerState = 'running' | 'stopped' | 'paused' | 'unknown'
 export type PowerAction = 'running' | 'stopped' | 'reboot'
 export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'canceled'
+export type ClusterOverviewRange = '1h' | '6h' | '24h' | '7d'
 
 export interface Quota {
   number: number

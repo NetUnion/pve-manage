@@ -14,7 +14,9 @@ import (
 )
 
 const (
-	clusterOverviewBucket       = "5 minutes"
+	clusterOverviewMinuteBucket = "1 minute"
+	clusterOverviewFineBucket   = "5 minutes"
+	clusterOverviewWideBucket   = "30 minutes"
 	clusterOverviewVMStaleAfter = 3 * time.Minute
 )
 
@@ -96,7 +98,12 @@ func (s *Server) handleClusterOverview(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	response, err := s.loadClusterOverview(r.Context(), user.IsAdmin)
+	window, bucket, ok := clusterOverviewRange(r.URL.Query().Get("range"))
+	if !ok {
+		s.jsonError(w, http.StatusBadRequest, "invalid range")
+		return
+	}
+	response, err := s.loadClusterOverview(r.Context(), user.IsAdmin, window, bucket)
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "load cluster overview", "error", err)
 		s.jsonError(w, http.StatusInternalServerError, "cluster overview unavailable")
@@ -105,7 +112,22 @@ func (s *Server) handleClusterOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) loadClusterOverview(ctx context.Context, includeUnconfigured bool) (clusterOverviewResponse, error) {
+func clusterOverviewRange(value string) (time.Duration, string, bool) {
+	switch value {
+	case "", "24h":
+		return 24 * time.Hour, clusterOverviewFineBucket, true
+	case "1h":
+		return time.Hour, clusterOverviewMinuteBucket, true
+	case "6h":
+		return 6 * time.Hour, clusterOverviewFineBucket, true
+	case "7d":
+		return 7 * 24 * time.Hour, clusterOverviewWideBucket, true
+	default:
+		return 0, "", false
+	}
+}
+
+func (s *Server) loadClusterOverview(ctx context.Context, includeUnconfigured bool, window time.Duration, bucket string) (clusterOverviewResponse, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return clusterOverviewResponse{}, err
@@ -217,13 +239,13 @@ func (s *Server) loadClusterOverview(ctx context.Context, includeUnconfigured bo
 	}
 
 	now := time.Now().UTC()
-	cutoff := now.Add(-24 * time.Hour)
+	cutoff := now.Add(-window)
 	rows, err = tx.QueryContext(ctx, `
 		SELECT cluster_key,node,recorded_at,cpu_ratio,mem_used,mem_total
 		FROM (
 			SELECT cluster_key,node,recorded_at,cpu_ratio,mem_used,mem_total,
 				ROW_NUMBER() OVER(
-					PARTITION BY cluster_key,node,date_bin('`+clusterOverviewBucket+`',recorded_at,TIMESTAMPTZ '2000-01-01')
+					PARTITION BY cluster_key,node,date_bin('`+bucket+`',recorded_at,TIMESTAMPTZ '2000-01-01')
 					ORDER BY recorded_at DESC
 				) AS bucket_row
 			FROM cluster_node_samples WHERE recorded_at >= $1
@@ -379,7 +401,7 @@ func (s *Server) loadClusterOverview(ctx context.Context, includeUnconfigured bo
 		FROM (
 			SELECT cluster_key,storage_key,identity_node,recorded_at,used,total,
 				ROW_NUMBER() OVER(
-					PARTITION BY cluster_key,storage_key,identity_node,date_bin('`+clusterOverviewBucket+`',recorded_at,TIMESTAMPTZ '2000-01-01')
+					PARTITION BY cluster_key,storage_key,identity_node,date_bin('`+bucket+`',recorded_at,TIMESTAMPTZ '2000-01-01')
 					ORDER BY recorded_at DESC
 				) AS bucket_row
 			FROM cluster_storage_samples WHERE recorded_at >= $1

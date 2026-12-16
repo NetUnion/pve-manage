@@ -1,5 +1,5 @@
 import type { Page, Route } from '@playwright/test'
-import type { AdminVMTask, ClusterOverviewResponse, MaintenanceTask, Me, SecurityGroup, SSHKey, Template, VM, VMTask } from '../src/lib/types'
+import type { AdminVMTask, ClusterOverviewRange, ClusterOverviewResponse, MaintenanceTask, Me, SecurityGroup, SSHKey, Template, VM, VMTask } from '../src/lib/types'
 
 function vm(overrides: Partial<VM> & Pick<VM, 'id' | 'vmid' | 'vmname' | 'owner_username'>): VM {
   return {
@@ -16,19 +16,45 @@ function vm(overrides: Partial<VM> & Pick<VM, 'id' | 'vmid' | 'vmname' | 'owner_
 const GiB = 1024 ** 3
 const TiB = 1024 ** 4
 
-function nodeHistory(end: number, phase = 0) {
-  return Array.from({ length: 49 }, (_, index) => ({
-    at: new Date(end - (48 - index) * 30 * 60_000).toISOString(),
+const historyRangeConfig: Record<ClusterOverviewRange, { duration: number, points: number }> = {
+  '1h': { duration: 60 * 60_000, points: 31 },
+  '6h': { duration: 6 * 60 * 60_000, points: 49 },
+  '24h': { duration: 24 * 60 * 60_000, points: 49 },
+  '7d': { duration: 7 * 24 * 60 * 60_000, points: 113 },
+}
+
+function nodeHistory(end: number, phase = 0, range: ClusterOverviewRange = '24h') {
+  const config = historyRangeConfig[range]
+  return Array.from({ length: config.points }, (_, index) => ({
+    at: new Date(end - (config.points - 1 - index) * config.duration / (config.points - 1)).toISOString(),
     cpu_ratio: Math.max(0.03, Math.min(0.95, 0.25 + Math.sin((index + phase) / 4) * 0.16 + index / 300)),
     mem_ratio: Math.max(0.05, Math.min(0.97, 0.5 + Math.cos((index + phase) / 6) * 0.18)),
   }))
 }
 
-function storageHistory(end: number, phase = 0) {
-  return Array.from({ length: 49 }, (_, index) => ({
-    at: new Date(end - (48 - index) * 30 * 60_000).toISOString(),
+function storageHistory(end: number, phase = 0, range: ClusterOverviewRange = '24h') {
+  const config = historyRangeConfig[range]
+  return Array.from({ length: config.points }, (_, index) => ({
+    at: new Date(end - (config.points - 1 - index) * config.duration / (config.points - 1)).toISOString(),
     used_ratio: Math.max(0.05, Math.min(0.97, 0.4 + Math.sin((index + phase) / 8) * 0.08 + index / 220)),
   }))
+}
+
+function clusterOverviewForRange(overview: ClusterOverviewResponse, range: ClusterOverviewRange): ClusterOverviewResponse {
+  const end = Date.now()
+  return {
+    clusters: overview.clusters.map((cluster) => ({
+      ...cluster,
+      nodes: cluster.nodes.map((node, index) => ({
+        ...node,
+        history: node.history.length ? nodeHistory(end, index * 3, range) : [],
+      })),
+      storages: cluster.storages.map((storage, index) => ({
+        ...storage,
+        history: storage.history.length ? storageHistory(end, index * 3 + 1, range) : [],
+      })),
+    })),
+  }
 }
 
 export function createClusterOverview(admin = true): ClusterOverviewResponse {
@@ -161,7 +187,10 @@ export async function installApiFixture(page: Page, state = createApiFixture()) 
     const url = new URL(request.url())
     const path = url.pathname
     const method = request.method()
-    const record = `${method} ${path}`
+    const range = url.searchParams.get('range')
+    const record = path === '/api/cluster-overview' && range !== null
+      ? `${method} ${path}?range=${range}`
+      : `${method} ${path}`
     state.requests.push(record)
     const json = async (payload: unknown, status = 200) => {
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) })
@@ -170,7 +199,11 @@ export async function installApiFixture(page: Page, state = createApiFixture()) 
     if (state.failPaths.includes(path)) return json({ error: `isolated failure: ${path}` }, 500)
 
     if (path === '/api/me') return json(state.me)
-    if (path === '/api/cluster-overview') return json(state.clusterOverview)
+    if (path === '/api/cluster-overview') {
+      const selectedRange = range ?? '24h'
+      if (!Object.hasOwn(historyRangeConfig, selectedRange)) return json({ error: 'invalid range' }, 400)
+      return json(selectedRange === '24h' ? state.clusterOverview : clusterOverviewForRange(state.clusterOverview, selectedRange as ClusterOverviewRange))
+    }
     if (path === '/api/config/options') {
       return json({ clusters: [{ key: 'alpha', name: 'Alpha Cluster', limit: 100, start_vmid: 1000,
         cpu: [

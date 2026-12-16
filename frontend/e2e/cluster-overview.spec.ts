@@ -77,6 +77,78 @@ test('集群概览支持全部/单集群、共享本地去重、过期未知与�
   expect(errors).toEqual([])
 })
 
+test('本地存储归入节点行，共享存储独立聚合并支持展开完整趋势', async ({ page }) => {
+  const errors = runtimeErrors(page)
+  await installApiFixture(page)
+  await page.goto('/clusters')
+  const alpha = page.locator('[aria-labelledby="cluster-alpha"]')
+  const pve1 = alpha.locator('[data-node-row="pve1"]')
+  const pve2 = alpha.locator('[data-node-row="pve2"]')
+  await expect(pve1.locator('[data-storage-key="local"][data-storage-shared="false"]')).toHaveCount(1)
+  await expect(pve2.locator('[data-storage-key="local"][data-storage-shared="false"]')).toHaveCount(1)
+  await expect(pve2.locator('[data-storage-key="raw-pve2"][data-storage-shared="false"]')).toHaveCount(1)
+
+  const dedicated = alpha.getByTestId('dedicated-storage-section')
+  await expect(dedicated.locator('[data-storage-key="shared-nas"][data-storage-shared="true"]')).toHaveCount(1)
+  await expect(dedicated.locator('[data-storage-key="local"]')).toHaveCount(0)
+  await expect(dedicated.locator('[data-storage-key="raw-pve2"]')).toHaveCount(0)
+
+  await alpha.getByRole('button', { name: '展开 pve1 详情', exact: true }).click()
+  const nodeDetails = alpha.locator('[data-node-details="pve1"]')
+  await expect(nodeDetails).toBeVisible()
+  await expect(nodeDetails.getByRole('img', { name: 'pve1 CPU 与内存最近 24 小时趋势', exact: true })).toBeVisible()
+  await expect(nodeDetails.locator('[data-storage-trend-key="local"][data-storage-trend-node="pve1"]')).toBeVisible()
+  await expect(nodeDetails.locator('[data-storage-trend-key="local"][data-storage-trend-node="pve1"]').getByRole('img', { name: 'Local SSD · pve1 存储使用率最近 24 小时趋势', exact: true })).toBeVisible()
+  await expect(nodeDetails.locator('[data-trend-mode="full"]')).toHaveCount(2)
+  await expect(nodeDetails).toContainText('12 小时前')
+  await expect(nodeDetails).toContainText('历史桶末值')
+  await alpha.getByRole('button', { name: '收起 pve1 详情', exact: true }).click()
+  await expect(alpha.locator('[data-node-details="pve1"]')).toHaveCount(0)
+
+  const shared = dedicated.locator('[data-storage-key="shared-nas"]')
+  await shared.getByRole('button', { name: '展开 Remote High Capacity 趋势', exact: true }).click()
+  const storageDetails = dedicated.locator('[data-storage-details="shared-nas"]')
+  await expect(storageDetails).toBeVisible()
+  await expect(storageDetails.getByRole('img', { name: 'Remote High Capacity 存储使用率最近 24 小时趋势', exact: true })).toBeVisible()
+  await expect(storageDetails).toContainText('当前可用节点')
+  await shared.getByRole('button', { name: '收起 Remote High Capacity 趋势', exact: true }).click()
+  await expect(dedicated.locator('[data-storage-details="shared-nas"]')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('切换趋势时间范围请求独立窗口并更新完整趋势坐标', async ({ page }) => {
+  const errors = runtimeErrors(page)
+  const state = await installApiFixture(page)
+  await page.goto('/clusters')
+  const alpha = page.locator('[aria-labelledby="cluster-alpha"]')
+  await alpha.getByRole('button', { name: '展开 pve1 详情', exact: true }).click()
+  const details = alpha.locator('[data-node-details="pve1"]')
+  const nodeTrend = details.locator('[aria-label="pve1 完整趋势"]')
+
+  for (const item of [
+    { range: '1h', start: '1 小时前', middle: '30 分钟前', aria: 'pve1 CPU 与内存最近 1 小时趋势' },
+    { range: '6h', start: '6 小时前', middle: '3 小时前', aria: 'pve1 CPU 与内存最近 6 小时趋势' },
+    { range: '24h', start: '24 小时前', middle: '12 小时前', aria: 'pve1 CPU 与内存最近 24 小时趋势' },
+    { range: '7d', start: '7 天前', middle: '3.5 天前', aria: 'pve1 CPU 与内存最近 7 天趋势' },
+  ] as const) {
+    const toggle = page.getByRole('group', { name: '趋势时间范围', exact: true }).getByRole('button', { name: item.range, exact: true })
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    const requestRecord = item.range === '24h' ? 'GET /api/cluster-overview' : `GET /api/cluster-overview?range=${item.range}`
+    await expect.poll(() => state.requests.includes(requestRecord)).toBe(true)
+    await expect(alpha.getByRole('heading', { name: 'Alpha Cluster', exact: true })).toBeVisible()
+    await expect(details.getByRole('img', { name: item.aria, exact: true })).toBeVisible()
+    await expect(nodeTrend.locator('[data-trend-mode="full"]')).toHaveAttribute('data-trend-range', item.range)
+    await expect(nodeTrend).toContainText(item.start)
+    await expect(nodeTrend).toContainText(item.middle)
+    await expect(nodeTrend).toContainText('现在')
+  }
+  expect(state.requests).toContain('GET /api/cluster-overview?range=1h')
+  expect(state.requests).toContain('GET /api/cluster-overview?range=6h')
+  expect(state.requests).toContain('GET /api/cluster-overview?range=7d')
+  expect(errors).toEqual([])
+})
+
 test('创建参考按 CPU 与存储可用节点取交集，超余量只提示且本地共享可切换', async ({ page }) => {
   const errors = runtimeErrors(page)
   const state = await installApiFixture(page)

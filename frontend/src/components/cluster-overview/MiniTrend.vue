@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { formatDateTime, formatPercent } from '@/lib/format'
+import type { ClusterOverviewRange } from '@/lib/types'
 
 export interface MiniTrendPoint {
   at: string
@@ -20,26 +21,60 @@ interface PlottedPoint {
   y: number
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   label: string
   series: MiniTrendSeries[]
   now: number
-}>()
+  range?: ClusterOverviewRange
+  compact?: boolean
+}>(), { range: '24h', compact: false })
 
 const width = 260
 const height = 86
 const top = 4
 const bottom = 82
-const day = 24 * 60 * 60_000
-const maximumConnectedGap = 60 * 60_000
 const gridTicks = [1, 0.75, 0.5, 0.25, 0]
+const rangeConfig: Record<ClusterOverviewRange, {
+  duration: number
+  maximumConnectedGap: number
+  axisLabels: [string, string, string]
+  ariaLabel: string
+}> = {
+  '1h': {
+    duration: 60 * 60_000,
+    maximumConnectedGap: 5 * 60_000,
+    axisLabels: ['1 小时前', '30 分钟前', '现在'],
+    ariaLabel: '最近 1 小时趋势',
+  },
+  '6h': {
+    duration: 6 * 60 * 60_000,
+    maximumConnectedGap: 20 * 60_000,
+    axisLabels: ['6 小时前', '3 小时前', '现在'],
+    ariaLabel: '最近 6 小时趋势',
+  },
+  '24h': {
+    duration: 24 * 60 * 60_000,
+    maximumConnectedGap: 60 * 60_000,
+    axisLabels: ['24 小时前', '12 小时前', '现在'],
+    ariaLabel: '最近 24 小时趋势',
+  },
+  '7d': {
+    duration: 7 * 24 * 60 * 60_000,
+    maximumConnectedGap: 3 * 60 * 60_000,
+    axisLabels: ['7 天前', '3.5 天前', '现在'],
+    ariaLabel: '最近 7 天趋势',
+  },
+}
+
+const config = computed(() => rangeConfig[props.range])
+const ariaLabel = computed(() => `${props.label}${config.value.ariaLabel}`)
 
 function finiteRatio(value: number | null | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function pointX(at: number, start: number) {
-  return ((at - start) / day) * width
+function pointX(at: number, start: number, duration: number) {
+  return ((at - start) / duration) * width
 }
 
 function pointY(value: number) {
@@ -57,7 +92,7 @@ const paths = computed(() => {
   for (const points of timedSeries) {
     for (const point of points) windowEnd = Math.max(windowEnd, point.at)
   }
-  const windowStart = windowEnd - day
+  const windowStart = windowEnd - config.value.duration
 
   return props.series.map((series, index) => {
     // Missing buckets are absent from the API. Infer the normal cadence from
@@ -68,7 +103,9 @@ const paths = computed(() => {
       .filter((gap) => gap > 0)
       .sort((left, right) => left - right)
     const medianGap = gaps.length ? gaps[Math.floor((gaps.length - 1) / 2)] : null
-    const connectedGap = medianGap === null ? maximumConnectedGap : Math.min(maximumConnectedGap, medianGap * 1.5)
+    const connectedGap = medianGap === null
+      ? config.value.maximumConnectedGap
+      : Math.min(config.value.maximumConnectedGap, medianGap * 1.5)
 
     const segments: string[] = []
     const isolated: PlottedPoint[] = []
@@ -93,7 +130,7 @@ const paths = computed(() => {
         continue
       }
       if (previousAt === null || point.at - previousAt > connectedGap) closeSegment()
-      const plotted = { x: pointX(point.at, windowStart), y: pointY(point.value) }
+      const plotted = { x: pointX(point.at, windowStart, config.value.duration), y: pointY(point.value) }
       segment.push(`${segment.length ? 'L' : 'M'} ${plotted.x.toFixed(2)} ${plotted.y.toFixed(2)}`)
       segmentPoints.push(plotted)
       previousAt = point.at
@@ -116,23 +153,29 @@ const latestSampleLabel = computed(() => {
 </script>
 
 <template>
-  <div class="min-w-0">
-    <div class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-      <span class="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">24h 趋势</span>
-      <span v-for="item in paths" :key="item.key" class="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-        <svg class="h-1 w-3 overflow-visible" viewBox="0 0 12 2" aria-hidden="true"><line x1="0" y1="1" x2="12" y2="1" :stroke="item.color" stroke-width="2" :stroke-dasharray="item.dashed ? '3 2' : undefined" /></svg>
-        {{ item.label }}末值 <span class="font-medium tabular-nums text-foreground">{{ formatPercent(item.latest?.value, 0) }}</span>
+  <div :class="compact ? 'w-[156px] max-w-full min-w-0' : 'min-w-0'" :data-trend-range="range" :data-trend-mode="compact ? 'compact' : 'full'">
+    <div :class="compact ? 'mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px]' : 'mb-2 flex flex-wrap items-center gap-x-3 gap-y-1'">
+      <span v-if="!compact" class="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">{{ range }} 趋势</span>
+      <span v-for="item in paths" :key="item.key" class="inline-flex items-center gap-1 whitespace-nowrap text-muted-foreground" :class="compact ? '' : 'text-[11px]'">
+        <svg class="h-1 w-3 shrink-0 overflow-visible" viewBox="0 0 12 2" aria-hidden="true"><line x1="0" y1="1" x2="12" y2="1" :stroke="item.color" stroke-width="2" :stroke-dasharray="item.dashed ? '3 2' : undefined" /></svg>
+        {{ compact ? item.label : `${item.label}末值` }} <span class="font-medium tabular-nums text-foreground">{{ formatPercent(item.latest?.value, 0) }}</span>
       </span>
-      <span v-if="latestSampleLabel" class="ml-auto text-[10px] text-muted-foreground">历史桶末值 {{ latestSampleLabel }} · 非当前实时值</span>
+      <span v-if="!compact && latestSampleLabel" class="ml-auto text-[10px] text-muted-foreground">历史桶末值 {{ latestSampleLabel }} · 非当前实时值</span>
     </div>
 
     <template v-if="hasSamples">
-      <div class="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-        <div class="flex h-24 flex-col justify-between py-1 text-right text-[9px] leading-none tabular-nums text-muted-foreground sm:h-28" aria-hidden="true">
+      <div :class="compact ? '' : 'grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2'">
+        <div v-if="!compact" class="flex h-24 flex-col justify-between py-1 text-right text-[9px] leading-none tabular-nums text-muted-foreground sm:h-28" aria-hidden="true">
           <span v-for="tick in gridTicks" :key="tick">{{ tick * 100 }}%</span>
         </div>
-        <svg class="block h-24 w-full overflow-visible sm:h-28" :viewBox="`-2 -2 ${width + 4} ${height + 4}`" preserveAspectRatio="none" role="img" :aria-label="`${label}最近 24 小时趋势`">
-          <title>{{ label }}最近 24 小时趋势</title>
+        <svg
+          :class="compact ? 'block h-10 w-full overflow-visible' : 'block h-24 w-full overflow-visible sm:h-28'"
+          :viewBox="`-2 -2 ${width + 4} ${height + 4}`"
+          preserveAspectRatio="none"
+          role="img"
+          :aria-label="ariaLabel"
+        >
+          <title>{{ ariaLabel }}</title>
           <line v-for="tick in gridTicks" :key="tick" x1="0" :y1="pointY(tick)" :x2="width" :y2="pointY(tick)" :stroke="tick === 0 || tick === 1 ? 'var(--border)' : 'var(--grid-line)'" stroke-width="1" :stroke-dasharray="tick === 0 || tick === 1 ? undefined : '3 5'" vector-effect="non-scaling-stroke" />
           <line :x1="width" :y1="top" :x2="width" :y2="bottom" stroke="var(--grid-line)" stroke-width="1" stroke-dasharray="2 4" vector-effect="non-scaling-stroke" />
           <template v-for="item in paths" :key="item.key">
@@ -142,13 +185,13 @@ const latestSampleLabel = computed(() => {
           </template>
         </svg>
       </div>
-      <div class="mt-1 grid grid-cols-[28px_minmax(0,1fr)] gap-2 text-[10px] text-muted-foreground" aria-hidden="true">
+      <div v-if="!compact" class="mt-1 grid grid-cols-[28px_minmax(0,1fr)] gap-2 text-[10px] text-muted-foreground" aria-hidden="true">
         <span />
-        <div class="flex items-center justify-between gap-2"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>
+        <div class="flex items-center justify-between gap-2"><span v-for="axisLabel in config.axisLabels" :key="axisLabel">{{ axisLabel }}</span></div>
       </div>
     </template>
-    <div v-else class="flex h-9 items-center justify-between gap-3 rounded-md border border-dashed border-border px-2.5 text-[10px] text-muted-foreground" role="img" :aria-label="`${label}最近 24 小时趋势`">
-      <span>24 小时前 — 现在</span><span>暂无有效采样</span>
+    <div v-else :class="compact ? 'flex h-10 items-center justify-center rounded-md border border-dashed border-border px-2 text-[10px] text-muted-foreground' : 'flex h-9 items-center justify-between gap-3 rounded-md border border-dashed border-border px-2.5 text-[10px] text-muted-foreground'" role="img" :aria-label="ariaLabel">
+      <span v-if="!compact">{{ config.axisLabels[0] }} — 现在</span><span>暂无有效采样</span>
     </div>
   </div>
 </template>
